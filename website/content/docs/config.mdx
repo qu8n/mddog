@@ -7,6 +7,8 @@ description: The config file and every key in it.
 
 To change a default setting, create a config file `~/.config/mddog/config.toml`. (If `XDG_CONFIG_HOME` is set, use `$XDG_CONFIG_HOME/mddog/config.toml` instead.)
 
+mddog ignores a key it doesn't know, and uses the default for a choice or a built-in theme name it doesn't know, such as a theme from a newer release. It names them in the status row once the row is free, so a config synced from a machine with a newer version still works. A wrong type, a bad number, or a missing theme file stops mddog with an error that names the line and the key.
+
 This is a config with every key at its default value:
 
 ```toml title="~/.config/mddog/config.toml"

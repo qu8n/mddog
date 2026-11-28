@@ -1,7 +1,9 @@
 # Example mddog config. Copy it to ~/.config/mddog/config.toml, or to
 # $XDG_CONFIG_HOME/mddog/config.toml if XDG_CONFIG_HOME is set.
 # Every value here is the default, so you only need the keys you change.
-# An unknown key or a bad value stops mddog with an error that names the key.
+# An unknown key is ignored, and an unknown name for a choice or a built-in theme falls back to the
+# default, both named when mddog starts. A wrong type, a bad number, or a missing theme file stops
+# mddog with an error that names the key.
 
 # One theme, such as "github-dark", or one for each macOS appearance as below.
 # A theme is a built-in name (github-light, github-dark, obsidian-light, obsidian-dark)

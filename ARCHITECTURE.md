@@ -43,7 +43,7 @@ The command line. It parses the options, checks the file before it takes the ter
 
 ### `src/config.rs`, `src/theme.rs`, `src/appearance.rs`
 
-`config` reads the optional `config.toml` once, at startup, into a `OnceLock`. Other code reads it with `config::get()`. An unknown key or a bad value stops the run with an error that names the file, line, and key. `config.example.toml` lists every key. `config::save` writes a `theme` value back to `config.toml`. Config holds no state that changes while mddog runs.
+`config` reads the optional `config.toml` once, at startup, into a `OnceLock`. Other code reads it with `config::get()`. An unknown key is ignored and kept in `Config::unknown`. An unknown name for a choice, such as `callouts`, or for a built-in theme falls back to the default and is kept in `Config::unknown_values`. The viewer names both in a notice once the page's status row is free. A wrong type, a bad number, or a missing theme file stops the run with an error that names the file, line, and key. `--headless` stays silent, since the plugin reads any stderr line as an error. `config.example.toml` lists every key. `config::save` writes a `theme` value back to `config.toml`. Config holds no state that changes while mddog runs.
 
 `appearance::Shown` decides which theme is on screen: the config's light and dark themes, a theme the theme list (T) puts over them, and on Linux the light or dark answer from the terminal. `Viewer` owns one and headless mode owns another. Each passes the resolved theme down to the engine, the skeleton, the file list, and the previews. `appearance` also reads the system's light or dark setting.
 

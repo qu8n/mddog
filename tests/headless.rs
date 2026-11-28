@@ -155,3 +155,28 @@ fn the_plugin_fixture_matches_what_mdd_prints() {
     }
     std::fs::write(FIXTURE, text).unwrap();
 }
+
+#[test]
+fn headless_ignores_unknown_config_keys_silently() {
+    let dir = std::env::temp_dir().join(format!("mddog-headless-unknown-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("mddog")).unwrap();
+    std::fs::write(dir.join("mddog/config.toml"), "future_key = 1\n").unwrap();
+    let file = dir.join("doc.md");
+    std::fs::write(&file, "# one\n").unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mdd"))
+        .env("MDDOG_CACHE_DIR", test_cache())
+        .env("XDG_CONFIG_HOME", &dir)
+        .args(["--headless", "40", "--"])
+        .arg(&file)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let line = BufReader::new(child.stdout.take().unwrap()).lines().next().unwrap().unwrap();
+    assert!(line.starts_with('{'), "{line}");
+    term(child.id() as i32);
+    let out = child.wait_with_output().unwrap();
+    // The plugin shows any stderr line as an error.
+    assert_eq!(String::from_utf8_lossy(&out.stderr), "");
+    let _ = std::fs::remove_dir_all(&dir);
+}

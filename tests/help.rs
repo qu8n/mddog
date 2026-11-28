@@ -2104,6 +2104,53 @@ fn a_reload_while_labels_show_does_not_turn_the_next_key_into_a_command() {
 }
 
 #[test]
+fn an_unknown_config_key_is_ignored_with_a_notice() {
+    let dir = scratch("unknownkey");
+    std::fs::write(dir.join("mddog/config.toml"), "future_key = 1\ncopy_on_select = true\n").unwrap();
+    std::fs::write(dir.join("a.md"), "# Hello\n").unwrap();
+    let a = dir.join("a.md");
+    let Viewer { mut child, mut tty, out } = open(a.to_str().unwrap(), 80, &[("XDG_CONFIG_HOME", dir.to_str().unwrap())]);
+    let shown = wait_for(&out, 0, b"a=p,");
+    wait_for(&out, shown, b"Unknown config key future_key, ignored");
+    tty.write_all(b"q").unwrap();
+    assert_eq!(exits_within(&mut child, LIMIT), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_unknown_key_notice_waits_for_the_first_file_from_the_list() {
+    let dir = scratch("unknownlist");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join("alpha.md"), "# Alpha title\n").unwrap();
+    std::fs::write(dir.join("mddog/config.toml"), "future_key = 1\n[file_list.preview]\nshow_by_default = false\n").unwrap();
+    let Viewer { mut child, mut tty, out } = start(&[], Some(&dir), 80, &[("XDG_CONFIG_HOME", dir.to_str().unwrap())], false);
+    let list = wait_for(&out, 0, b"Alpha title");
+    assert!(!String::from_utf8_lossy(&out.lock().unwrap()).contains("Unknown config key"));
+    tty.write_all(b"alpha\r").unwrap();
+    let shown = wait_for(&out, list, b"a=p,");
+    wait_for(&out, shown, b"Unknown config key future_key, ignored");
+    tty.write_all(b"q").unwrap();
+    assert_eq!(exits_within(&mut child, LIMIT), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_unknown_key_notice_shows_once_another_startup_notice_clears() {
+    let dir = scratch("unknownafter");
+    std::fs::write(dir.join("mddog/config.toml"), "future_key = 1\n").unwrap();
+    std::fs::write(dir.join("a.txt"), "# Hello\n").unwrap();
+    let a = dir.join("a.txt");
+    let Viewer { mut child, mut tty, out } = open(a.to_str().unwrap(), 80, &[("XDG_CONFIG_HOME", dir.to_str().unwrap())]);
+    let shown = wait_for(&out, 0, b"a=p,");
+    let first = wait_for(&out, shown, b"shown as Markdown");
+    assert!(!String::from_utf8_lossy(&out.lock().unwrap()).contains("Unknown config key"));
+    wait_for(&out, first, b"Unknown config key future_key, ignored");
+    tty.write_all(b"q").unwrap();
+    assert_eq!(exits_within(&mut child, LIMIT), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_link_with_no_opener_installed_is_copied_instead() {
     let dir = scratch("noopener");
     std::fs::write(dir.join("mddog/config.toml"), "open_command = [\"mddog-no-such-opener\"]\n").unwrap();

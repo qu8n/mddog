@@ -7,12 +7,14 @@ pub use crate::render::doc::Callouts;
 use crate::theme::{self, Theme};
 
 #[derive(Deserialize, Debug, PartialEq)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct Config {
+    #[serde(deserialize_with = "theme_or_default")]
     pub theme: ThemeSpec,
     /// Releasing a drag or double-click selection copies it.
     pub copy_on_select: bool,
     /// How `> [!kind]` blocks read.
+    #[serde(deserialize_with = "callouts_or_default")]
     pub callouts: Callouts,
     pub max_width: MaxWidth,
     #[serde(deserialize_with = "open_command")]
@@ -21,22 +23,57 @@ pub struct Config {
     /// The `theme` key's themes, read.
     #[serde(skip)]
     pub themes: Themes,
+    /// Keys this version doesn't know, as dotted paths, ignored.
+    #[serde(skip)]
+    pub unknown: Vec<String>,
+    /// Values this version doesn't know, as `key = "value"`, replaced by the default.
+    #[serde(skip)]
+    pub unknown_values: Vec<String>,
 }
 
 impl Default for Config {
     fn default() -> Config {
         let theme = ThemeSpec::default();
         let themes = theme.load(Path::new("")).expect("built-in themes");
-        Config { theme, copy_on_select: false, callouts: Callouts::Github, max_width: MaxWidth(100), file_list: FileList::default(), open_command: default_open_command(), themes }
+        Config {
+            theme,
+            copy_on_select: false,
+            callouts: Callouts::Github,
+            max_width: MaxWidth(100),
+            file_list: FileList::default(),
+            open_command: default_open_command(),
+            themes,
+            unknown: vec![],
+            unknown_values: vec![],
+        }
     }
 }
 
 #[derive(Deserialize, Debug, Clone, PartialEq, Eq)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct FileList {
     pub preview: ListPreview,
     #[serde(deserialize_with = "extensions")]
     pub extensions: Vec<String>,
+}
+
+impl Config {
+    pub fn unknown_notice(&self) -> Option<String> {
+        let keys = match &self.unknown[..] {
+            [] => None,
+            [one] => Some(format!("Unknown config key {one}, ignored")),
+            many => Some(format!("Unknown config keys {}, ignored", many.join(", "))),
+        };
+        let values = match &self.unknown_values[..] {
+            [] => None,
+            [one] => Some(format!("Unknown config value {one}, using the default")),
+            many => Some(format!("Unknown config values {}, using the defaults", many.join(", "))),
+        };
+        match (keys, values) {
+            (Some(k), Some(v)) => Some(format!("{k}. {v}")),
+            (k, v) => k.or(v),
+        }
+    }
 }
 
 impl Default for FileList {
@@ -74,6 +111,60 @@ fn open_command<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D
     Ok(cmd)
 }
 
+thread_local! {
+    static UNKNOWN_VALUES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn note_unknown_value(key: &str, value: &str) {
+    UNKNOWN_VALUES.with_borrow_mut(|v| v.push(format!("{key} = {value:?}")));
+}
+
+fn known_or<'de, D: serde::Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D, key: &str, default: T) -> Result<T, D::Error> {
+    let s = String::deserialize(d)?;
+    match T::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(&s)) {
+        Ok(v) => Ok(v),
+        Err(_) => {
+            note_unknown_value(key, &s);
+            Ok(default)
+        }
+    }
+}
+
+fn callouts_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Callouts, D::Error> {
+    known_or(d, "callouts", Callouts::default())
+}
+
+fn position_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Position, D::Error> {
+    known_or(d, "file_list.preview.position", ListPreview::default().position)
+}
+
+fn narrow_position_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<NarrowPosition, D::Error> {
+    known_or(d, "file_list.preview.narrow_position", ListPreview::default().narrow_position)
+}
+
+fn theme_or_default<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ThemeSpec, D::Error> {
+    use serde::de::Error;
+    let s = String::deserialize(d)?;
+    let known = |t: &str| theme::is_file(t.trim()) || theme::builtin(t.trim()).is_some();
+    let (light, dark) = match ThemeSpec::default() {
+        ThemeSpec::Pair { light, dark } => (light, dark),
+        ThemeSpec::One(_) => unreachable!("the default theme is a pair"),
+    };
+    let spec = match slots(&s) {
+        Some((l, d)) if !known(l) || !known(d) => {
+            note_unknown_value("theme", &s);
+            let pick = |t: &str, fallback: Source| if known(t) { ThemeSpec::try_from(t.to_string()).map(|spec| spec.sources()[0].clone()) } else { Ok(fallback) };
+            pick(l, light).and_then(|light| pick(d, dark).map(|dark| ThemeSpec::Pair { light, dark }))
+        }
+        None if !s.contains(',') && !s.contains(':') && !known(&s) => {
+            note_unknown_value("theme", &s);
+            Ok(ThemeSpec::default())
+        }
+        _ => ThemeSpec::try_from(s),
+    };
+    spec.map_err(D::Error::custom)
+}
+
 fn extensions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
     use serde::de::Error;
     let list = Vec::<String>::deserialize(d)?;
@@ -87,12 +178,14 @@ fn extensions<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::
 }
 
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
-#[serde(deny_unknown_fields, default)]
+#[serde(default)]
 pub struct ListPreview {
+    #[serde(deserialize_with = "position_or_default")]
     pub position: Position,
     pub size: Size,
     /// A window narrower than this many columns uses the `narrow_` keys.
     pub narrow_columns: u16,
+    #[serde(deserialize_with = "narrow_position_or_default")]
     pub narrow_position: NarrowPosition,
     /// Unset means `size`.
     pub narrow_size: Option<Size>,
@@ -321,7 +414,9 @@ pub fn read(dir: &Path) -> Result<Config, String> {
 
 /// Parses a config file and reads its theme files. `dir` is the folder relative theme paths start from.
 pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
-    let mut config: Config = toml::from_str(text).map_err(|e| {
+    let mut unknown = vec![];
+    UNKNOWN_VALUES.with_borrow_mut(Vec::clear);
+    let mut config: Config = toml::Deserializer::parse(text).and_then(|d| serde_ignored::deserialize(d, |p| unknown.push(p.to_string()))).map_err(|e| {
         let msg = e.message().trim().replace('\n', " ");
         let Some(span) = e.span() else { return msg };
         let line = text[..span.start].matches('\n').count() + 1;
@@ -330,6 +425,8 @@ pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
             None => format!("line {line}: {msg}"),
         }
     })?;
+    config.unknown = unknown;
+    config.unknown_values = UNKNOWN_VALUES.take();
     config.themes = config.theme.load(dir).map_err(|e| {
         let at = text.lines().take_while(|l| !l.trim_start().starts_with('[')).position(|l| l.split('=').next().is_some_and(|k| k.trim() == "theme"));
         at.map_or_else(|| format!("theme: {e}"), |i| format!("line {}: theme: {e}", i + 1))
@@ -592,6 +689,55 @@ mod tests {
     }
 
     #[test]
+    fn unknown_keys_are_ignored_and_listed() {
+        let c = parse("theme = \"github-dark\"\nfuture_key = 1\n[file_list]\nlater = true\n[file_list.preview]\nsoon = \"x\"\n[new_table]\na = 1\n").unwrap();
+        assert_eq!(c.theme, parse("theme = \"github-dark\"\n").unwrap().theme);
+        assert_eq!(c.unknown, ["file_list.later", "file_list.preview.soon", "future_key", "new_table"]);
+        assert_eq!(c.unknown_notice().unwrap(), "Unknown config keys file_list.later, file_list.preview.soon, future_key, new_table, ignored");
+        assert_eq!(parse("x = 1\n").unwrap().unknown_notice().unwrap(), "Unknown config key x, ignored");
+        assert_eq!(parse("").unwrap().unknown_notice(), None);
+        // Removed keys are ignored like any other.
+        let c = parse("prewarm = false\nsmooth_scroll = false\n[mermaid]\nengine = \"pele\"\n[colours]\n[background]\ndark = \"terminal\"\n").unwrap();
+        assert_eq!(c.unknown, ["background", "colours", "mermaid", "prewarm", "smooth_scroll"]);
+        let e = parse("future_key = 1\ncallouts = 5\n").unwrap_err();
+        assert!(e.starts_with("line 2: callouts: "), "{e}");
+    }
+
+    #[test]
+    fn unknown_values_of_known_keys_fall_back_to_the_default() {
+        let c = parse("callouts = \"future\"\n[file_list.preview]\nposition = \"middle\"\nnarrow_position = \"corner\"\n").unwrap();
+        assert_eq!(c.callouts, Callouts::Github);
+        assert_eq!(c.file_list.preview.position, Position::Right);
+        assert_eq!(c.file_list.preview.narrow_position, NarrowPosition::Bottom);
+        assert_eq!(c.unknown_values, ["callouts = \"future\"", "file_list.preview.narrow_position = \"corner\"", "file_list.preview.position = \"middle\""]);
+        assert!(c.unknown.is_empty());
+
+        let c = parse("theme = \"new-theme\"\n").unwrap();
+        assert_eq!(c.theme, ThemeSpec::default());
+        assert_eq!(c.unknown_notice().unwrap(), "Unknown config value theme = \"new-theme\", using the default");
+        let c = parse("theme = \"light:new-light,dark:obsidian-dark\"\n").unwrap();
+        assert_eq!(c.theme, ThemeSpec::try_from("light:github-light,dark:obsidian-dark".to_string()).unwrap());
+        assert_eq!(c.unknown_values, ["theme = \"light:new-light,dark:obsidian-dark\""]);
+        assert!(parse("theme = \"github-dark\"\n").unwrap().unknown_values.is_empty());
+
+        let c = parse("x = 1\ncallouts = \"future\"\n").unwrap();
+        assert_eq!(c.unknown_notice().unwrap(), "Unknown config key x, ignored. Unknown config value callouts = \"future\", using the default");
+
+        for (bad, key) in [
+            ("callouts = 5\n", "line 1: callouts: "),
+            ("[file_list.preview]\nposition = true\n", "line 2: file_list.preview.position: "),
+            ("[file_list.preview]\nsize = \"big\"\n", "line 2: file_list.preview.size: "),
+            ("max_width = 3\n", "line 1: max_width: "),
+            ("theme = 7\n", "line 1: theme: "),
+            ("theme = \"light:github-light\"\n", "line 1: theme: "),
+            ("theme = \"missing.css\"\n", "line 1: theme: "),
+        ] {
+            let e = parse(bad).unwrap_err();
+            assert!(e.starts_with(key), "{bad}: {e}");
+        }
+    }
+
+    #[test]
     fn open_command() {
         assert_eq!(parse("").unwrap().open_command, [if cfg!(target_os = "macos") { "open" } else { "xdg-open" }]);
         assert_eq!(parse("open_command = [\"ssh\", \"mac\", \"open\"]\n").unwrap().open_command, ["ssh", "mac", "open"]);
@@ -617,13 +763,12 @@ mod tests {
         let p = c.file_list.preview;
         assert_eq!((p.position, p.size, p.narrow_position, p.narrow_size, p.show_by_default), (Position::Left, Size::Cells(50), NarrowPosition::Hidden, Some(Size::Percent(30)), false));
         assert_eq!(p.narrow_columns, 120);
-        let e = parse("[file_list.preview]\nposition = \"hidden\"\n").unwrap_err();
-        assert!(e.starts_with("line 2: file_list.preview.position: "), "{e}");
+        assert_eq!(parse("[file_list.preview]\nposition = \"hidden\"\n").unwrap().file_list.preview.position, Position::Right);
         for bad in ["\"150%\"", "\"0%\"", "0", "-3", "\"big\""] {
             let e = parse(&format!("[file_list.preview]\nsize = {bad}\n")).unwrap_err();
             assert!(e.starts_with("line 2: file_list.preview.size: expected a number of cells"), "{bad}: {e}");
         }
-        assert!(parse("[file_list.preview]\nside = \"right\"\n").is_err());
+        assert_eq!(parse("[file_list.preview]\nside = \"right\"\n").unwrap().unknown, ["file_list.preview.side"]);
     }
 
     #[test]
@@ -683,25 +828,10 @@ mod tests {
             assert!(!e.contains('\n'), "{e}");
             e
         };
-        let e = one_line("[background]\ndark = \"terminal\"\n");
-        assert!(e.starts_with("line 1: background: "), "{e}");
         let e = one_line("copy_on_select = \"yes\"\n");
         assert!(e.starts_with("line 1: copy_on_select: "), "{e}");
-        // Removed keys get the unknown-key error like any other.
-        let e = one_line("prewarm = false\n");
-        assert!(e.starts_with("line 1: prewarm: "), "{e}");
-        let e = one_line("[mermaid]\nengine = \"pele\"\n");
-        assert!(e.starts_with("line 1: mermaid: "), "{e}");
-        let e = one_line("smooth_scroll = false\n");
-        assert!(e.starts_with("line 1: smooth_scroll: "), "{e}");
-        let e = one_line("[colours]\n");
-        assert!(e.starts_with("line 1: colours: "), "{e}");
         let e = one_line("theme = \"dark\n");
         assert!(e.starts_with("line 1: theme: "), "{e}");
-        let e = one_line("callouts = \"gitlab\"\n");
-        assert!(e.starts_with("line 1: callouts: "), "{e}");
-        let e = one_line("theme = \"dark\"\n");
-        assert!(e.starts_with("line 1: theme: unknown theme \"dark\". Built-in themes: github-light, github-dark"), "{e}");
         let e = one_line("theme = \"light:github-light\"\n");
         assert!(e.starts_with("line 1: theme: expected one theme, or \"light:THEME,dark:THEME\""), "{e}");
         let e = one_line("copy_on_select = false\ntheme = \"light:github-light,dark:missing.css\"\n");

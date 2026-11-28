@@ -27,6 +27,7 @@ const LATE_LIMIT: Duration = Duration::from_secs(60);
 const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 const COPY_FEEDBACK: Duration = Duration::from_secs(2);
 const NOTICE: Duration = Duration::from_secs(3);
+const UNKNOWN_KEYS_NOTICE: Duration = Duration::from_secs(10);
 const PROBE_WAIT: Duration = Duration::from_secs(1);
 const CLICK_AGAIN: Duration = Duration::from_millis(300);
 /// The time between a glide's frames.
@@ -204,6 +205,8 @@ pub struct Viewer {
     cache: Cache,
     img_col: u16,
     img_cols: u16,
+    /// The unknown config keys notice hasn't shown yet.
+    unknown_keys_due: bool,
     /// Whether the page loaded. A missing page makes the next re-render or file event try again.
     loaded: bool,
     /// The loaded page's theme.
@@ -415,6 +418,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         cache,
         img_col: 0,
         img_cols: size.cols,
+        unknown_keys_due: config::get().unknown_notice().is_some(),
         loaded: false,
         theme: config::get().themes.light,
         shown,
@@ -520,6 +524,7 @@ impl Viewer {
 
     fn event_loop(&mut self) {
         while !self.quit {
+            self.note_unknown_keys();
             let busy = self.late.is_some() || self.resize.pending() || self.prefetch_target().is_some();
             let mut timeout = if self.glide.is_some() {
                 GLIDE_FRAME
@@ -1431,6 +1436,18 @@ impl Viewer {
         let bytes = read.then(|| std::fs::read(&self.file).ok()).flatten().unwrap_or_else(|| self.stamp.clone());
         let src = if bytes == self.stamp { self.src.clone() } else { String::from_utf8_lossy(&bytes).into_owned() };
         self.render_doc(bytes, src, true);
+    }
+
+    /// Waits for the page with a free status row.
+    fn note_unknown_keys(&mut self) {
+        let a = &self.app;
+        if !self.unknown_keys_due || self.listing || a.notice.is_some() || a.prompt.is_some() || a.help || a.expanded || a.themes.is_some() {
+            return;
+        }
+        self.unknown_keys_due = false;
+        if let Some(n) = config::get().unknown_notice() {
+            self.notify_with(&n, OnClick::Hints, UNKNOWN_KEYS_NOTICE);
+        }
     }
 
     fn notify(&mut self, msg: &str) {
