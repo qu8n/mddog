@@ -20,7 +20,12 @@ copy_on_select = false
 # a fold marker (+ or -), and nested callouts.
 callouts = "github"
 
-# The command that opens web and mail links, with the link added as its last argument,
+# Who opens web and mail links. "command" runs open_command. "terminal" marks each link as an OSC 8
+# hyperlink, which the terminal opens with its own link click, on the machine it runs on, and a click
+# in mddog then copies the link.
+open_links = "command"
+
+# The command that opens web and mail links when open_links is "command", with the link added as its last argument,
 # or put where an argument says {url}. The default is ["open"] on macOS and ["xdg-open"] on Linux.
 # Change it when mddog runs on another machine than the one you sit at, so links open in front
 # of you. The link comes from the file, so never pass it to ssh as an argument, which runs it

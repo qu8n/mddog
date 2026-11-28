@@ -17,6 +17,7 @@ pub struct Config {
     #[serde(deserialize_with = "callouts_or_default")]
     pub callouts: Callouts,
     pub max_width: MaxWidth,
+    pub open_links: OpenLinks,
     #[serde(deserialize_with = "open_command")]
     pub open_command: Vec<String>,
     pub file_list: FileList,
@@ -39,6 +40,7 @@ impl Default for Config {
             theme,
             copy_on_select: false,
             callouts: Callouts::Github,
+            open_links: OpenLinks::Command,
             max_width: MaxWidth(100),
             file_list: FileList::default(),
             open_command: default_open_command(),
@@ -96,6 +98,17 @@ impl FileList {
             [rest @ .., last] => format!("{}, or {last}", rest.join(", ")),
         }
     }
+}
+
+/// Who opens web and mail links.
+#[derive(Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum OpenLinks {
+    /// mddog runs `open_command`.
+    #[default]
+    Command,
+    /// The terminal, from OSC 8 cells under each link.
+    Terminal,
 }
 
 pub fn default_open_command() -> Vec<String> {
@@ -745,6 +758,14 @@ mod tests {
             let e = parse(bad).unwrap_err();
             assert!(e.starts_with("line 1: open_command: "), "{e}");
         }
+    }
+
+    #[test]
+    fn open_links() {
+        assert_eq!(parse("").unwrap().open_links, OpenLinks::Command);
+        assert_eq!(parse("open_links = \"terminal\"\n").unwrap().open_links, OpenLinks::Terminal);
+        let e = parse("open_links = \"browser\"\n").unwrap_err();
+        assert!(e.starts_with("line 1: open_links: "), "{e}");
     }
 
     #[test]

@@ -92,6 +92,11 @@ fn on_path(name: &str, path: &std::ffi::OsStr) -> bool {
     std::env::split_paths(path).any(|d| std::fs::metadata(d.join(name)).is_ok_and(|m| m.is_file() && std::os::unix::fs::PermissionsExt::mode(&m.permissions()) & 0o111 != 0))
 }
 
+/// Whether `open_links = "terminal"` leaves web and mail links to the terminal, through OSC 8.
+pub fn by_terminal() -> bool {
+    crate::config::get().open_links == crate::config::OpenLinks::Terminal
+}
+
 pub fn open(url: String, failed: impl FnOnce(String) + Send + 'static) -> Result<(), String> {
     let cmd = &crate::config::get().open_command;
     let capture = *cmd != crate::config::default_open_command();

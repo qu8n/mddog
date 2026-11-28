@@ -517,17 +517,24 @@ impl Engine {
         Some(st.page.urls.get(l as usize - 1).cloned().unwrap_or_default())
     }
 
+    /// Each link box in view, cut to the view and to its scrolled block, with the link's index and URL.
+    pub fn link_boxes(&self, top: f64, height: f64) -> Vec<(Rect, u32, String)> {
+        let st = self.st.borrow();
+        let (top, bottom) = (self.px(top), self.px(top + height));
+        st.page
+            .links
+            .iter()
+            .filter_map(|l| {
+                let r = shown_part(&st, (l.x + dx(&st, l.clip), l.y, l.w, l.h), l.clip, top, bottom)?;
+                Some((self.css(r), l.link, st.page.urls.get(l.link as usize - 1).cloned().unwrap_or_default()))
+            })
+            .collect()
+    }
+
     pub fn targets(&self, top: f64, height: f64) -> Vec<Rect> {
         let st = self.st.borrow();
         let (top, bottom) = (self.px(top), self.px(top + height));
-        let visible = |(x, y, w, h): (f32, f32, f32, f32), clip: u16| {
-            let (mut x0, mut y0, mut x1, mut y1) = (x, y.max(top), x + w, (y + h).min(bottom));
-            if clip > 0 {
-                let hs = &st.page.hscroll[clip as usize - 1];
-                (x0, y0, x1, y1) = (x0.max(hs.x), y0.max(hs.y), x1.min(hs.x + hs.w), y1.min(hs.y + hs.h));
-            }
-            (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
-        };
+        let visible = |r, clip| shown_part(&st, r, clip, top, bottom);
         let mut best: HashMap<u32, (f32, f32, f32, f32)> = HashMap::new();
         for l in &st.page.links {
             if let Some(r) = visible((l.x + dx(&st, l.clip), l.y, l.w, l.h), l.clip) {
@@ -792,6 +799,16 @@ fn in_clip(st: &State, clip: u16, x: f32, y: f32) -> bool {
         let hs = &st.page.hscroll[clip as usize - 1];
         x >= hs.x && x <= hs.x + hs.w && y >= hs.y && y <= hs.y + hs.h
     }
+}
+
+/// The part of a box between `top` and `bottom`, and inside its scrolled block for a `clip` past 0.
+fn shown_part(st: &State, (x, y, w, h): (f32, f32, f32, f32), clip: u16, top: f32, bottom: f32) -> Option<(f32, f32, f32, f32)> {
+    let (mut x0, mut y0, mut x1, mut y1) = (x, y.max(top), x + w, (y + h).min(bottom));
+    if clip > 0 {
+        let hs = &st.page.hscroll[clip as usize - 1];
+        (x0, y0, x1, y1) = (x0.max(hs.x), y0.max(hs.y), x1.min(hs.x + hs.w), y1.min(hs.y + hs.h));
+    }
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1 - x0, y1 - y0))
 }
 
 fn link_at(st: &State, x: f32, y: f32) -> Option<u32> {

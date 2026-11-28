@@ -2172,6 +2172,24 @@ fn the_unknown_key_notice_shows_once_another_startup_notice_clears() {
 }
 
 #[test]
+fn open_links_terminal_leaves_web_links_to_the_terminal() {
+    let dir = scratch("osc8");
+    std::fs::write(dir.join("mddog/config.toml"), "open_links = \"terminal\"\n").unwrap();
+    std::fs::write(dir.join("a.md"), "[web](https://example.com) and [here](#top)\n").unwrap();
+    let a = dir.join("a.md");
+    let Viewer { mut child, mut tty, out } = open(a.to_str().unwrap(), 80, &[("XDG_CONFIG_HOME", dir.to_str().unwrap())]);
+    let shown = wait_for(&out, 0, b"a=p,");
+    let linked = wait_for(&out, shown, b";https://example.com\x1b\\ ");
+    assert!(!String::from_utf8_lossy(&out.lock().unwrap()).contains(";#top\x1b\\"));
+    tty.write_all(b"fs").unwrap();
+    let copied = wait_for(&out, linked, b"\x1b]52;c;aHR0cHM6Ly9leGFtcGxlLmNvbQ==");
+    wait_for(&out, copied, b"Copied https://example.com");
+    tty.write_all(b"q").unwrap();
+    assert_eq!(exits_within(&mut child, LIMIT), Some(true));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_link_with_no_opener_installed_is_copied_instead() {
     let dir = scratch("noopener");
     std::fs::write(dir.join("mddog/config.toml"), "open_command = [\"mddog-no-such-opener\"]\n").unwrap();
@@ -2185,4 +2203,165 @@ fn a_link_with_no_opener_installed_is_copied_instead() {
     tty.write_all(b"q").unwrap();
     assert_eq!(exits_within(&mut child, LIMIT), Some(true));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// OSC 8 link cells as a terminal keeps them.
+#[derive(Default)]
+struct LinkScreen {
+    links: std::collections::HashMap<(u32, u32), String>,
+    batch: std::collections::HashSet<(u32, u32)>,
+    framed: bool,
+    at: (u32, u32),
+    link: Option<String>,
+}
+
+impl LinkScreen {
+    /// Returns linked cells a frame ended with but didn't link.
+    fn feed(&mut self, b: &[u8]) -> Vec<String> {
+        let mut stale = Vec::new();
+        let mut i = 0;
+        while i < b.len() {
+            match b[i] {
+                0x1b if b.get(i + 1) == Some(&b'[') => {
+                    let Some(f) = (i + 2..b.len()).find(|&j| (0x40..=0x7e).contains(&b[j])) else { break };
+                    self.csi(std::str::from_utf8(&b[i + 2..f]).unwrap_or(""), b[f], &mut stale);
+                    i = f + 1;
+                }
+                0x1b if matches!(b.get(i + 1), Some(b']' | b'_' | b'P')) => {
+                    let Some(e) = (i + 2..b.len()).find(|&j| b[j] == 0x07 || (b[j] == 0x1b && b.get(j + 1) == Some(&b'\\'))) else { break };
+                    if b[i + 1] == b']' {
+                        self.osc(&b[i + 2..e]);
+                    }
+                    i = e + if b[e] == 0x07 { 1 } else { 2 };
+                }
+                0x1b => i += 2,
+                b'\r' => {
+                    self.at.1 = 1;
+                    i += 1;
+                }
+                b'\n' => {
+                    self.at.0 += 1;
+                    i += 1;
+                }
+                c => {
+                    if c >= 0x20 && c != 0x7f && c & 0xc0 != 0x80 {
+                        self.put();
+                    }
+                    i += 1;
+                }
+            }
+        }
+        stale
+    }
+
+    fn put(&mut self) {
+        match &self.link {
+            Some(u) => {
+                self.links.insert(self.at, u.clone());
+                self.batch.insert(self.at);
+            }
+            None => {
+                self.links.remove(&self.at);
+            }
+        }
+        self.at.1 += 1;
+    }
+
+    fn osc(&mut self, body: &[u8]) {
+        let Some(rest) = body.strip_prefix(b"8;") else { return };
+        let uri = rest.iter().position(|&c| c == b';').map_or(&b""[..], |p| &rest[p + 1..]);
+        self.link = (!uri.is_empty()).then(|| String::from_utf8_lossy(uri).into_owned());
+        if self.link.is_some() && !self.framed {
+            self.batch.clear();
+            self.framed = true;
+        }
+    }
+
+    fn csi(&mut self, p: &str, f: u8, stale: &mut Vec<String>) {
+        match (p, f) {
+            ("?2026", b'h') => self.framed = false,
+            ("?2026", b'l') => {
+                let mut left: Vec<_> = self.links.iter().filter(|(c, _)| !self.batch.contains(c)).map(|(c, u)| format!("{c:?} {u}")).collect();
+                left.sort();
+                stale.extend(left);
+            }
+            ("?1049", _) => self.wipe(),
+            _ if p.starts_with('?') => {}
+            _ => {
+                let n: Vec<u32> = p.split(';').map(|s| s.parse().unwrap_or(0)).collect();
+                let arg = |i: usize| n.get(i).copied().filter(|&v| v > 0).unwrap_or(1);
+                let (r, c) = self.at;
+                match f {
+                    b'H' | b'f' => self.at = (arg(0), arg(1)),
+                    b'J' if n[0] >= 2 || (n[0] == 0 && self.at == (1, 1)) => self.wipe(),
+                    b'J' => self.links.retain(|&(lr, lc), _| if n[0] == 1 { lr > r || (lr == r && lc > c) } else { lr < r || (lr == r && lc < c) }),
+                    b'K' => self.links.retain(|&(lr, lc), _| lr != r || (n[0] == 0 && lc < c) || (n[0] == 1 && lc > c)),
+                    b'X' => self.links.retain(|&(lr, lc), _| lr != r || lc < c || lc >= c + arg(0)),
+                    b'G' => self.at.1 = arg(0),
+                    b'd' => self.at.0 = arg(0),
+                    b'A' | b'F' => self.at.0 = r.saturating_sub(arg(0)).max(1),
+                    b'B' | b'E' => self.at.0 = r + arg(0),
+                    b'C' => self.at.1 = c + arg(0),
+                    b'D' => self.at.1 = c.saturating_sub(arg(0)).max(1),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn wipe(&mut self) {
+        self.links.clear();
+        self.batch.clear();
+        self.framed = false;
+    }
+
+    fn urls(&self) -> std::collections::BTreeSet<&str> {
+        self.links.values().map(String::as_str).collect()
+    }
+}
+
+#[test]
+fn link_cells_match_the_links_in_view_after_each_frame() {
+    let dir = scratch("osc8frames");
+    let trace = dir.join("trace.log");
+    std::fs::write(dir.join("mddog/config.toml"), "open_links = \"terminal\"\n").unwrap();
+    let page = |first: &str| (1..40).fold(format!("{first} and [keep](https://keep.example/0)\n\n"), |s, i| s + &format!("Line {i} [keep {i}](https://keep.example/{i})\n\n"));
+    let a = dir.join("a.md");
+    std::fs::write(&a, page("[gone](https://gone.example/)")).unwrap();
+    let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
+    let Viewer { mut child, mut tty, out } = open(a.to_str().unwrap(), 80, &env);
+    wait_for(&out, 0, b";https://gone.example/\x1b\\");
+    let mut steps = vec![("open", quiet(&out))];
+    std::fs::write(&a, page("gone")).unwrap();
+    wait_trace(&trace, "mark reloaded");
+    steps.push(("reload", quiet(&out)));
+    resize(&tty, libc::winsize { ws_row: 36, ws_col: 70, ws_xpixel: 70 * 18, ws_ypixel: 36 * 38 });
+    wait_trace(&trace, "mark resize");
+    steps.push(("resize", quiet(&out)));
+    tty.write_all(b"?").unwrap();
+    wait_for(&out, 0, b"Press ? or Esc");
+    steps.push(("help", quiet(&out)));
+    tty.write_all(b"?").unwrap();
+    steps.push(("help closed", quiet(&out)));
+    tty.write_all(b"jjjjj").unwrap();
+    steps.push(("scroll", quiet(&out)));
+    tty.write_all(b"q").unwrap();
+    let quit = exits_within(&mut child, LIMIT);
+    let _ = std::fs::remove_dir_all(&dir);
+    let all = out.lock().unwrap().clone();
+    let mut screen = LinkScreen::default();
+    let mut from = 0;
+    for (step, end) in steps {
+        let stale = screen.feed(&all[from..end]);
+        from = end;
+        assert!(stale.is_empty(), "after {step}, cells the last frame didn't link still carry links: {stale:?}");
+        let urls = screen.urls();
+        assert!(!urls.contains("https://gone.example/") || step == "open", "after {step}, a cell still opens the removed link");
+        if step == "help" {
+            assert!(urls.is_empty(), "links stay under help: {urls:?}");
+        } else {
+            assert!(urls.iter().any(|u| u.starts_with("https://keep.example/")), "after {step}, no link cells: {urls:?}");
+        }
+    }
+    assert_eq!(quit, Some(true));
 }

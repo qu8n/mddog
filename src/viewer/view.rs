@@ -95,6 +95,49 @@ impl Grid {
     }
 }
 
+/// A run of cells on one row that the terminal opens as a link: row and column from 1, width, link index, URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LinkCell {
+    row: u16,
+    col: u16,
+    n: u16,
+    id: u32,
+    url: String,
+}
+
+/// The cells under each web or mail link box (CSS px on the page), for a view `g.top` device px down,
+/// kept to the page's columns and the view's rows.
+fn link_cells(boxes: &[(Rect, u32, String)], g: &Grid, cols: u16, rows: u16) -> Vec<LinkCell> {
+    let (cw, ch) = (f64::from(g.cell_w), f64::from(g.cell_h));
+    let mut out = vec![];
+    for ([x, y, w, h], id, url) in boxes {
+        if !matches!(Link::of(url), Some(Link::Open(_))) {
+            continue;
+        }
+        let (c0, c1) = centered(x * g.scale / cw, (x + w) * g.scale / cw, cols);
+        let (r0, r1) = centered((y * g.scale - f64::from(g.top)) / ch, ((y + h) * g.scale - f64::from(g.top)) / ch, rows);
+        for row in r0..r1 {
+            if c1 > c0 {
+                out.push(LinkCell { row: row + 1, col: g.col0 + c0 + 1, n: c1 - c0, id: *id, url: url.clone() });
+            }
+        }
+    }
+    out
+}
+
+/// The cells from `a` to `b` (in cells) whose centers the span covers, or the one under its middle.
+fn centered(a: f64, b: f64, limit: u16) -> (u16, u16) {
+    let first = (a - 0.5).ceil().max(0.0);
+    let end = (b - 0.5).floor() + 1.0;
+    let (first, end) = if end > first {
+        (first, end)
+    } else {
+        let m = f64::midpoint(a, b).floor().max(0.0);
+        (m, m + 1.0)
+    };
+    (first.min(f64::from(limit)) as u16, end.min(f64::from(limit)) as u16)
+}
+
 fn pixel_spot((x, y): (u16, u16), (cell_w, cell_h): (u32, u32), (cols, rows): (u16, u16)) -> Spot {
     let (cx, cy) = (f64::from(x) / f64::from(cell_w), f64::from(y) / f64::from(cell_h));
     let cell = (cx as u16 + 1, cy as u16 + 1);
@@ -207,6 +250,8 @@ pub struct Viewer {
     img_cols: u16,
     /// The unknown config keys notice hasn't shown yet.
     unknown_keys_due: bool,
+    /// The OSC 8 link cells on screen, with `open_links = "terminal"`.
+    linked: Vec<LinkCell>,
     /// Whether the page loaded. A missing page makes the next re-render or file event try again.
     loaded: bool,
     /// The loaded page's theme.
@@ -419,6 +464,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         img_col: 0,
         img_cols: size.cols,
         unknown_keys_due: config::get().unknown_notice().is_some(),
+        linked: Vec::new(),
         loaded: false,
         theme: config::get().themes.light,
         shown,
@@ -1251,6 +1297,11 @@ impl Viewer {
 
     fn open_link(&mut self, link: Link) -> bool {
         match link {
+            Link::Open(url) if link::by_terminal() => {
+                self.copy_text(&url);
+                self.notify(&format!("Copied {url}"));
+                false
+            }
             Link::Open(url) => {
                 let shown = format!("Opened {url}");
                 let tx = self.tx.clone();
@@ -1678,6 +1729,7 @@ impl Viewer {
         let loader = self.loader.take();
         if loader.is_some() {
             frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
+            self.linked.clear();
         }
         let todo = if self.app.help { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
         self.cache.free_stale(&mut frees);
@@ -1685,6 +1737,7 @@ impl Viewer {
             drop(loader);
             let mut out = frees;
             self.cache.free_all(&mut out);
+            self.draw_links(&mut out, false);
             self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows));
             chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette);
             self.needs_clear = true;
@@ -1701,6 +1754,7 @@ impl Viewer {
         {
             let mut out = frees;
             self.cache.free_all(&mut out);
+            Self::unlink_all(&mut out, &mut self.linked);
             let t = Instant::now();
             p.draw(&mut out, self.size.cols, self.size.rows, std::time::SystemTime::now(), &self.shown.theme().palette);
             self.place_preview(&mut out);
@@ -1715,6 +1769,7 @@ impl Viewer {
         }
         if std::mem::take(&mut self.needs_clear) {
             frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
+            self.linked.clear();
         }
         let mut snap = snapper(&self.engine, self.scale);
         let first = !keep.is_empty();
@@ -1739,6 +1794,7 @@ impl Viewer {
         self.tty.write(&bytes);
         let mut out = String::new();
         self.cache.place(&vis, &v, &mut out);
+        self.draw_links(&mut out, true);
         self.chrome().draw(&mut out);
         if self.probe.sync {
             out.push_str(term::SYNC_END);
@@ -1770,6 +1826,31 @@ impl Viewer {
             if let Some(path) = std::env::var_os("MDDOG_DUMP_VIEW") {
                 self.dump_view(Path::new(&path));
             }
+        }
+    }
+
+    /// Writes the OSC 8 cells under the links in view, with `open_links = "terminal"`, and takes back the last frame's.
+    fn draw_links(&mut self, out: &mut String, page: bool) {
+        let next = if page && link::by_terminal() && !self.app.expanded {
+            let (top, height) = self.view_css();
+            link_cells(&self.engine.link_boxes(top, height), &self.grid(), self.img_cols, self.viewport_rows() as u16)
+        } else {
+            vec![]
+        };
+        if next == self.linked {
+            return;
+        }
+        out.push_str(&self.theme.palette.reset());
+        Self::unlink_all(out, &mut self.linked);
+        for c in &next {
+            term::hyperlink(out, (c.row, c.col), c.n, c.id as usize, &c.url);
+        }
+        self.linked = next;
+    }
+
+    fn unlink_all(out: &mut String, linked: &mut Vec<LinkCell>) {
+        for c in linked.drain(..) {
+            term::unlink(out, (c.row, c.col), c.n);
         }
     }
 
@@ -2342,6 +2423,24 @@ mod tests {
         assert_eq!(zoom_start_at(one_x, two_x, false, true, true), two_x);
         // Later, it's a font zoom: WezTerm keeps the grid and grows the window.
         assert_eq!(zoom_start_at(one_x, two_x, false, true, false), one_x);
+    }
+
+    #[test]
+    fn web_and_mail_links_map_to_the_cells_under_them() {
+        let g = Grid { col0: 4, cell_w: 10, cell_h: 20, top: 40, scale: 2.0 };
+        let url = |u: &str| u.to_string();
+        let boxes = vec![
+            ([10.0, 30.0, 12.0, 10.0], 1, url("https://a.test")),
+            ([0.0, 45.0, 30.0, 15.0], 2, url("mailto:b@c.test")),
+            ([0.0, 30.0, 10.0, 10.0], 3, url("#top")),
+            ([0.0, 30.0, 10.0, 10.0], 4, url("notes.md")),
+            ([40.0, 30.0, 30.0, 10.0], 5, url("https://edge.test")),
+            ([90.0, 30.0, 40.0, 10.0], 6, url("https://past.test")),
+        ];
+        let cell = |row, col, n, id, u: &str| LinkCell { row, col, n, id, url: url(u) };
+        assert_eq!(link_cells(&boxes, &g, 10, 3), [cell(2, 7, 2, 1, "https://a.test"), cell(3, 5, 6, 2, "mailto:b@c.test"), cell(2, 13, 2, 5, "https://edge.test")]);
+        let stacked = vec![([0.0, 28.0, 10.0, 10.0], 7, url("https://one.test")), ([0.0, 38.0, 10.0, 10.0], 8, url("https://two.test")), ([0.0, 49.0, 10.0, 2.0], 9, url("https://thin.test"))];
+        assert_eq!(link_cells(&stacked, &g, 10, 5), [cell(2, 5, 2, 7, "https://one.test"), cell(3, 5, 2, 8, "https://two.test"), cell(4, 5, 2, 9, "https://thin.test")]);
     }
 
     #[test]
