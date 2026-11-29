@@ -58,7 +58,13 @@ impl Chrome<'_> {
         }
         let hw = hints_width(&hints);
         let room = cols.saturating_sub(hw + right.len());
-        let (mut line, lw) = term::fit(&left, if hw > 0 { room.saturating_sub(1) } else { room });
+        let max = if hw > 0 { room.saturating_sub(1) } else { room };
+        let (mut line, lw) = if self.app.shown_link_url().is_some() && term::width(&left) > max && max > 0 {
+            let (cut, w) = term::fit(&left, max - 1);
+            (cut + "…", w + 1)
+        } else {
+            term::fit(&left, max)
+        };
         let fill = cols.saturating_sub(lw + hw + right.len());
         line.push_str(&" ".repeat(fill));
         let mut spans = Vec::new();
@@ -411,6 +417,34 @@ mod tests {
         let mut app = App::default();
         app.notice = Some(app::Notice { text: "x".repeat(60), click: app::OnClick::Hints });
         assert!(keys(&Chrome { app: &app, name: "a.md", cols: 80, rows: 24, img_col: 0, palette: dark() }).is_empty());
+    }
+
+    #[test]
+    fn a_hovered_link_url_shows_cut_to_fit_unless_a_notice_or_help_is_up() {
+        let mut app = App::default();
+        let line = |app: &App| Chrome { app, name: "a.md", cols: 80, rows: 24, img_col: 0, palette: dark() }.bottom();
+        assert!(app.set_link_url(Some("#intro".into())) && !app.set_link_url(Some("#intro".into())));
+        assert!(line(&app).0.starts_with(" #intro "));
+        assert_eq!(keys(&Chrome { app: &app, name: "a.md", cols: 80, rows: 24, img_col: 0, palette: dark() }).len(), 3);
+        app.set_link_url(Some(format!("https://example.com/\x1b[2J{}", "x".repeat(200))));
+        let (text, lw, _) = line(&app);
+        let left = text.split('\x1b').next().unwrap().trim_end();
+        assert!(left.starts_with(" https://example.com/\u{fffd}[2J") && left.ends_with("x…"), "{text}");
+        assert_eq!(term::width(left), lw);
+        assert_eq!(keys(&Chrome { app: &app, name: "a.md", cols: 80, rows: 24, img_col: 0, palette: dark() }).len(), 3);
+        app.show_notice("Copied", app::OnClick::Hints);
+        assert!(line(&app).0.starts_with(" Copied "));
+        app.clear_notice();
+        app.help = true;
+        assert!(line(&app).0.starts_with(" a.md "));
+        app.help = false;
+        assert!(app.set_link_url(None) && !app.set_link_url(Some(String::new())));
+        assert!(line(&app).0.starts_with(" a.md "));
+        (app.query, app.matches, app.current) = ("q".into(), vec![1, 2], 0);
+        app.set_link_url(Some("#intro".into()));
+        assert!(line(&app).0.starts_with(" #intro ") && !line(&app).0.contains("a.md"));
+        app.set_link_url(None);
+        assert!(line(&app).0.starts_with(" a.md  \"q\" 1/2 "));
     }
 
     #[test]

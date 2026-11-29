@@ -1682,6 +1682,27 @@ fn the_pointer_shape_follows_the_mouse() {
 }
 
 #[test]
+fn the_status_row_shows_the_hovered_link_url() {
+    let dir = scratch("link-url");
+    let file = dir.join("a.md");
+    let words = "loremipsumdolorsitamet consecteturadipiscingelit ".repeat(200);
+    std::fs::write(&file, format!("[{words}](https://example.com/hovered)\n")).unwrap();
+    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &[("MDDOG_SCALE", "2")]);
+    let drawn = wait_for(&out, 0, b"a=p,");
+    tty.write_all(b"\x1b[<35;40;4M").unwrap();
+    let hand = wait_for(&out, drawn, b"\x1b]22;pointer\x1b\\");
+    tty.write_all(b"\x1b[<35;40;40M").unwrap();
+    let off = wait_for(&out, hand, b"\x1b]22;left_ptr\x1b\\");
+    tty.write_all(b"q").unwrap();
+    let quit = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(find(&out.lock().unwrap()[drawn..hand], b" https://example.com/hovered ").is_some(), "hovering the link did not show its URL");
+    assert!(out.lock().unwrap()[hand..off].windows(6).any(|w| w == b" a.md "), "moving off the link did not put the status row back");
+    assert_eq!(quit, Some(true));
+}
+
+#[test]
 fn a_wheel_before_any_move_sets_the_pointer_shape() {
     let dir = scratch("wheel-pointer");
     let file = dir.join("a.md");

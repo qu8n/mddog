@@ -1175,6 +1175,10 @@ impl Viewer {
         self.hover_page = page;
         let (x, y) = if page { self.grid().point(spot, 0.5) } else { (-1.0, -1.0) };
         let (pointer, rects) = self.engine.hover(x, y);
+        let url = if page { self.engine.link(x, y) } else { None };
+        if self.app.set_link_url(url) {
+            self.draw_chrome();
+        }
         self.set_pointer(match pointer {
             Pointer::Text => "xterm",
             Pointer::Hand => self.probe.hand(),

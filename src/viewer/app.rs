@@ -201,6 +201,8 @@ pub struct App {
     pub help_top: u32,
     pub expanded: bool,
     pub notice: Option<Notice>,
+    /// The target of the link under the pointer.
+    pub link_url: Option<String>,
     pub missing: bool,
     /// Backspace with no jump left goes back to the file opened before this one.
     pub back_file: bool,
@@ -282,6 +284,21 @@ impl App {
 
     pub fn show_notice(&mut self, text: &str, click: OnClick) {
         self.notice = Some(Notice { text: text.to_string(), click });
+    }
+
+    /// Whether the hovered link's URL changed.
+    pub fn set_link_url(&mut self, url: Option<String>) -> bool {
+        let url = url.filter(|u| !u.is_empty());
+        if url == self.link_url {
+            return false;
+        }
+        self.link_url = url;
+        true
+    }
+
+    /// The hovered link's URL, while the status row shows it.
+    pub fn shown_link_url(&self) -> Option<&str> {
+        self.link_url.as_deref().filter(|_| self.prompt.is_none() && self.notice.is_none() && !self.help && !self.expanded)
     }
 
     pub fn clear_notice(&mut self) -> bool {
@@ -928,6 +945,9 @@ impl App {
     pub fn status(&self, name: &str) -> String {
         if let Some(d) = &self.prompt {
             return format!(" /{d} ");
+        }
+        if let Some(url) = self.shown_link_url() {
+            return format!(" {url} ");
         }
         match self.notice.as_ref().map(|n| &n.text) {
             Some(n) if !self.matches.is_empty() => format!("{}· {n} ", self.status_base(name)),
