@@ -568,3 +568,156 @@ fn a_folded_callout_opens_on_a_click() {
     assert!((0..40).step_by(2).any(|y| e.press(40.0, f64::from(y)) == Press::Other), "no title to click");
     assert_eq!(e.search("hidden body", None).len(), 1, "the click opened it");
 }
+
+/// The image sources a `dark` or light parse of `md` shows.
+fn imgs(md: &str, dark: bool) -> Vec<String> {
+    let mut out = vec![];
+    mddog::render::images::sources(&mddog::render::doc::parse_for(md, mddog::render::doc::Callouts::Github, dark).blocks, &mut out);
+    out
+}
+
+const GITHUB_PICTURE: &str = "<picture>\n  <source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n  <source media=\"(prefers-color-scheme: light)\" srcset=\"light.png\">\n  <img alt=\"Logo\" src=\"fallback.png\">\n</picture>\n";
+
+#[test]
+fn a_picture_takes_the_source_for_the_scheme() {
+    assert_eq!(imgs(GITHUB_PICTURE, true), ["dark.png"]);
+    assert_eq!(imgs(GITHUB_PICTURE, false), ["light.png"]);
+    let inline = "<p align=\"center\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png 1x, dark@2x.png 2x\" /><img src=\"light.png\" /></picture></p>\n";
+    assert_eq!(imgs(inline, true), ["dark.png"]);
+    assert_eq!(imgs(inline, false), ["light.png"]);
+}
+
+#[test]
+fn a_picture_with_no_matching_source_keeps_the_img() {
+    let md = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n<img src=\"light.png\">\n</picture>\n";
+    assert_eq!(imgs(md, false), ["light.png"]);
+}
+
+#[test]
+fn an_unknown_media_query_keeps_the_img() {
+    let md = "<picture>\n<source media=\"(min-width: 600px)\" srcset=\"wide.png\">\n<source media=\"(prefers-color-scheme: dark) and (min-width: 600px)\" srcset=\"dark-wide.png\">\n<img src=\"plain.png\">\n</picture>\n";
+    for dark in [true, false] {
+        assert_eq!(imgs(md, dark), ["plain.png"], "dark: {dark}");
+    }
+}
+
+#[test]
+fn the_first_matching_source_wins() {
+    let md = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"first.png\">\n<source srcset=\"second.png\">\n<img src=\"light.png\">\n</picture>\n";
+    assert_eq!(imgs(md, true), ["first.png"]);
+    assert_eq!(imgs(md, false), ["second.png"]);
+}
+
+#[test]
+fn a_source_of_an_unknown_type_is_skipped() {
+    let md = "<picture>\n<source type=\"image/avif\" srcset=\"logo.avif\">\n<source type=\"image/webp\" srcset=\"logo.webp\">\n<img src=\"logo.png\">\n</picture>\n";
+    assert_eq!(imgs(md, false), ["logo.webp"]);
+}
+
+#[test]
+fn a_source_outside_a_picture_is_ignored() {
+    let md = "<video>\n<source srcset=\"clip.png\">\n</video>\n\n<source srcset=\"loose.png\">\n<img src=\"plain.png\">\n";
+    assert_eq!(imgs(md, false), ["plain.png"]);
+    let src_only = "<picture>\n<source src=\"dark.png\">\n<img src=\"plain.png\">\n</picture>\n";
+    assert_eq!(imgs(src_only, false), ["plain.png"]);
+}
+
+#[test]
+fn an_unclosed_picture_does_not_reach_the_next_image() {
+    let open = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n";
+    assert_eq!(imgs(&format!("<div>\n{open}</div>\n\n<img src=\"later.png\">\n"), true), ["later.png"]);
+    assert_eq!(imgs(&format!("> {open}\n<img src=\"later.png\">\n"), true), ["later.png"]);
+    assert_eq!(imgs(&format!("{open}\ntext\n\n<img src=\"later.png\">\n"), true), ["later.png"]);
+    assert_eq!(imgs(&format!("{open}<div>\n<img src=\"nested.png\">\n</div>\n</picture>\n"), true), ["nested.png"], "only a direct child takes the source");
+}
+
+#[test]
+fn a_picture_split_by_blank_lines_still_picks() {
+    let md = "<picture>\n\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n\n<img src=\"light.png\">\n\n</picture>\n";
+    assert_eq!(imgs(md, true), ["dark.png"]);
+    assert_eq!(imgs(md, false), ["light.png"]);
+}
+
+#[test]
+fn a_picture_keeps_the_alt_width_and_link() {
+    let md = "<a href=\"https://x.y\"><picture><source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\"><img alt=\"Logo\" width=\"120\" src=\"light.png\"><img src=\"second.png\"></picture></a>\n";
+    let text = format!("{:?}", mddog::render::doc::parse_for(md, mddog::render::doc::Callouts::Github, true).blocks);
+    assert!(text.contains("Img { src: \"dark.png\", alt: \"Logo\", w: Some(120.0), link: 1 }"), "{text}");
+    assert!(text.contains("Img { src: \"second.png\""), "a second <img> keeps its own src: {text}");
+}
+
+#[test]
+fn mode_only_images_follow_the_scheme() {
+    use mddog::render::doc::{Block, Inline, parse_for};
+    let md = "![light](light.png#gh-light-mode-only)\n![dark](dark.png#gh-dark-mode-only)\n";
+    let raw = "<p align=\"center\">\n<img src=\"light.png#gh-light-mode-only\">\n<img src=\"dark.png#gh-dark-mode-only\">\n</p>\n";
+    for src in [md, raw] {
+        for (dark, want) in [(true, "dark.png#gh-dark-mode-only"), (false, "light.png#gh-light-mode-only")] {
+            assert_eq!(imgs(src, dark), [want], "dark: {dark}");
+            let mut paras = vec![];
+            mddog::render::doc::walk_shown(&parse_for(src, mddog::render::doc::Callouts::Github, dark).blocks, &mut |b| {
+                if let Block::Para(is) = b {
+                    paras.push(is.clone());
+                }
+            });
+            let ok = matches!(&paras[..], [p] if matches!(&p[..], [Inline::Img { .. }, rest @ ..] if rest.iter().all(|i| matches!(i, Inline::Text(t, _) if t.trim().is_empty()))));
+            assert!(ok, "the image leads its paragraph with no break: dark: {dark}: {paras:?}");
+        }
+    }
+    let joined = format!("{:?}", parse_for("See![x](a.png#gh-dark-mode-only)\nmore\n", mddog::render::doc::Callouts::Github, false).blocks);
+    assert!(joined.contains("Soft") && !joined.contains("Img"), "the words around a hidden image stay apart: {joined}");
+    let cells = "| a | b |\n|---|---|\n| x ![d](d.png#gh-dark-mode-only) | ![a](a.png) ![b](b.png) |\n";
+    assert!(format!("{:?}", parse_for(cells, mddog::render::doc::Callouts::Github, false).blocks).contains("Text(\" \""), "the next cell keeps its space");
+    let hidden = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n<img src=\"light.png#gh-light-mode-only\">\n</picture>\n";
+    assert_eq!(imgs(hidden, true), Vec::<String>::new(), "a mode fragment on the <img> hides the picture, as on GitHub");
+    let chosen = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"d.png#gh-light-mode-only\">\n<img src=\"light.png\">\n</picture>\n";
+    assert_eq!(imgs(chosen, true), ["d.png#gh-light-mode-only"], "GitHub's rule reads only the <img>'s own src");
+    assert_eq!(imgs("![x](a.png#GH-DARK-MODE-ONLY)\n", false), ["a.png#GH-DARK-MODE-ONLY"]);
+}
+
+#[test]
+fn a_picture_draws_the_dark_source_under_a_dark_theme() {
+    // Each variant contrasts with its own page, so a missing image shows.
+    let dir = std::env::temp_dir().join(format!("mddog-picture-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [("light.png", 0u8), ("dark.png", 255)] {
+        let mut out = vec![];
+        let mut enc = png::Encoder::new(&mut out, 80, 40);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&[v, v, v, 255].repeat(80 * 40)).unwrap();
+        std::fs::write(dir.join(name), out).unwrap();
+    }
+    let md = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n<img alt=\"square\" src=\"light.png\">\n</picture>\n";
+    for (theme, want) in [("github-light", 0.0), ("github-dark", 255.0)] {
+        let e = Engine::new(640.0, 2.0, false);
+        e.load(md, &dir, false, mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
+        let b = e.layout().blocks[0];
+        let (lo, hi) = lum_range(&e, [28.0, b.top + 2.0, 16.0, 10.0]);
+        assert!((lo - want).abs() < 2.0 && (hi - want).abs() < 2.0, "{theme}: {lo:.0}..{hi:.0}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_theme_change_picks_the_picture_again() {
+    let dir = std::env::temp_dir().join(format!("mddog-picture-again-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for (name, v) in [("light.png", 0u8), ("dark.png", 255)] {
+        let mut out = vec![];
+        let mut enc = png::Encoder::new(&mut out, 80, 40);
+        enc.set_color(png::ColorType::Rgba);
+        enc.set_depth(png::BitDepth::Eight);
+        enc.write_header().unwrap().write_image_data(&[v, v, v, 255].repeat(80 * 40)).unwrap();
+        std::fs::write(dir.join(name), out).unwrap();
+    }
+    let md = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n<img alt=\"square\" src=\"light.png\">\n</picture>\n";
+    let e = Engine::new(640.0, 2.0, false);
+    for (theme, want) in [("github-light", 0.0), ("github-dark", 255.0), ("github-light", 0.0)] {
+        e.load(md, &dir, false, mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
+        let b = e.layout().blocks[0];
+        let (lo, hi) = lum_range(&e, [28.0, b.top + 2.0, 16.0, 10.0]);
+        assert!((lo - want).abs() < 2.0 && (hi - want).abs() < 2.0, "{theme}: {lo:.0}..{hi:.0}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

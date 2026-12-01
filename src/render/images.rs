@@ -305,6 +305,10 @@ mod tests {
         let mut srcs = vec![];
         super::sources(&crate::render::doc::parse(md).blocks, &mut srcs);
         assert_eq!(srcs, ["a.png", "b.png", "c.svg", "d.png", "a.png", "https://x.test/r.png"]);
+        let mut light = vec![];
+        let md = "![l](l.png#gh-light-mode-only) ![d](d.png#gh-dark-mode-only)\n";
+        super::sources(&crate::render::doc::parse_for(md, crate::render::doc::Callouts::Github, false).blocks, &mut light);
+        assert_eq!(light, ["l.png#gh-light-mode-only"], "a dark-only image is never read under a light theme");
 
         let dir = std::env::temp_dir().join(format!("mddog-prefetch-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();

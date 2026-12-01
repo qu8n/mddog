@@ -10,7 +10,7 @@ mddog draws GitHub Flavored Markdown the way GitHub does. It supports:
 - Alerts: `[!NOTE]`, `[!TIP]`, `[!IMPORTANT]`, `[!WARNING]`, and `[!CAUTION]`. For Obsidian's callouts, set [`callouts = "obsidian"`](/docs/config#callouts)
 - Math in `$...$`, `$$...$$`, and `math` code blocks
 - Mermaid diagrams in `mermaid` code blocks
-- Local and remote images, including SVG
+- Local and remote images, including SVG. Light and dark variants follow the theme, through `<picture>` or GitHub's `#gh-dark-mode-only` and `#gh-light-mode-only`
 - Safe raw HTML, such as `<details>`, `<mark>`, `<kbd>`, `<ruby>`, and `<div align="center">`. Scripts, styles, and event handlers are dropped
 - YAML front matter, as a table of its top-level keys
 

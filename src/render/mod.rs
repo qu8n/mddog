@@ -15,6 +15,7 @@ pub mod mermaid;
 pub mod page;
 pub mod raster;
 pub mod remote;
+pub mod scheme;
 pub mod svg;
 pub mod text;
 pub mod theme;

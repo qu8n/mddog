@@ -2,6 +2,8 @@
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 
+use crate::render::scheme;
+
 mod dollars;
 
 /// Which app's rules a `> [!kind]` block follows.
@@ -311,6 +313,17 @@ struct Builder {
     /// Set while a raw HTML block is read, so its loose text becomes `Block::Text`.
     raw: bool,
     ruby: Vec<RubyAt>,
+    dark: bool,
+    picture: Option<Pic>,
+    /// Where an image hidden by its mode fragment was, so the break that joined it goes too.
+    hid_at: Option<usize>,
+}
+
+/// A `<picture>`'s choice so far.
+enum Pic {
+    Open,
+    Chosen(String),
+    Used,
 }
 
 struct RubyAt {
@@ -344,6 +357,9 @@ impl Builder {
         if self.in_image.is_some() {
             return;
         }
+        if self.hid_at.take() == Some(self.inl.len()) && s.trim().is_empty() {
+            return;
+        }
         self.inl.push(Inline::Text(s.to_string(), st));
     }
 
@@ -361,12 +377,33 @@ impl Builder {
             return;
         }
         self.ruby.clear();
+        self.hid_at = None;
         let v = std::mem::take(&mut self.inl);
         let v = finish_inlines(v, &mut self.links);
         if v.iter().any(|i| !matches!(i, Inline::Text(t, _) if t.trim().is_empty()) && !matches!(i, Inline::Soft)) {
             let in_p = matches!(self.stack.last().map(|f| &f.kind), Some(FrameKind::Align(_, n)) if n == "p");
             self.push_block(if self.raw && !in_p { Block::Text(v) } else { Block::Para(v) });
         }
+    }
+
+    /// Pushes an image, or drops it and the break that joined it when the mode fragment of its own URL, `own`,
+    /// names the other scheme.
+    fn push_img(&mut self, img: Inline, own: &str) {
+        if scheme::mode_only(own).is_some_and(|d| d != self.dark) {
+            match self.inl.last() {
+                Some(Inline::Soft) => {
+                    self.inl.pop();
+                }
+                Some(Inline::Text(t, _)) if t.trim().is_empty() => {
+                    self.inl.pop();
+                }
+                None | Some(Inline::Hard) => self.hid_at = Some(self.inl.len()),
+                Some(Inline::Text(t, _)) if t.ends_with(char::is_whitespace) => self.hid_at = Some(self.inl.len()),
+                _ => {}
+            }
+            return;
+        }
+        self.inl.push(img);
     }
 
     fn pop_frame(&mut self) -> Frame {
@@ -416,6 +453,9 @@ impl Builder {
             self.end_summary();
         }
         let f = self.pop_frame();
+        if matches!(&f.kind, FrameKind::Align(_, n) if n == "picture") {
+            self.picture = None;
+        }
         let blocks = f.blocks;
         let b = match f.kind {
             FrameKind::Align(a, _) => {
@@ -506,6 +546,18 @@ impl Builder {
             "div" | "p" | "center" | "section" | "article" | "header" | "footer" | "main" | "nav" | "figure" | "figcaption" | "picture" => {
                 self.flush();
                 self.stack.push(frame(FrameKind::Align(html_align(name, attr("align").as_deref()), name.to_string())));
+                if name == "picture" {
+                    self.picture = Some(Pic::Open);
+                }
+            }
+            "source" if matches!(self.picture, Some(Pic::Open)) => {
+                let media = attr("media").map_or(Some(true), |m| scheme::media_matches(&m, self.dark));
+                if media == Some(true)
+                    && scheme::type_ok(attr("type").as_deref())
+                    && let Some(url) = attr("srcset").as_deref().and_then(scheme::pick_srcset)
+                {
+                    self.picture = Some(Pic::Chosen(url));
+                }
             }
             "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => {
                 self.flush();
@@ -521,12 +573,17 @@ impl Builder {
                 self.push_block(Block::Rule);
             }
             "img" => {
-                let src = attr("src").unwrap_or_default();
+                let mut src = attr("src").unwrap_or_default();
                 let alt = attr("alt").unwrap_or_default();
                 let w = attr("width").and_then(|w| w.trim_end_matches("px").parse::<f32>().ok());
                 let link = self.link.last().copied().unwrap_or(0);
                 if self.in_image.is_none() {
-                    self.inl.push(Inline::Img { src, alt, w, link });
+                    let own = src.clone();
+                    let child = matches!(self.stack.last().map(|f| &f.kind), Some(FrameKind::Align(_, n)) if n == "picture");
+                    if child && let Some(Pic::Chosen(url)) = self.picture.replace(Pic::Used) {
+                        src = url;
+                    }
+                    self.push_img(Inline::Img { src, alt, w, link }, &own);
                 }
             }
             "a" => {
@@ -1019,6 +1076,11 @@ pub fn parse(src: &str) -> Doc {
 }
 
 pub fn parse_with(src: &str, callouts: Callouts) -> Doc {
+    parse_for(src, callouts, false)
+}
+
+/// Parses `src`, picking the image variants for a `dark` or light theme.
+pub fn parse_for(src: &str, callouts: Callouts, dark: bool) -> Doc {
     // mddog's math pre-pass: escapes Markdown inside math spans and holds `\$`, so the parser keeps math text.
     let protected = dollars::protect_math(src);
     let src = protected.as_str();
@@ -1053,6 +1115,9 @@ pub fn parse_with(src: &str, callouts: Callouts) -> Doc {
         html_buf: String::new(),
         raw: false,
         ruby: vec![],
+        dark,
+        picture: None,
+        hid_at: None,
     };
     let mut meta = None;
     let starts: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
@@ -1312,6 +1377,8 @@ impl Builder {
                 Tag::Paragraph => {
                     b.flush();
                     b.para_links = b.link.len();
+                    // A paragraph ends a picture's choice.
+                    b.picture = b.picture.take().map(|_| Pic::Used);
                     if matches!(b.stack.last().map(|f| &f.kind), Some(FrameKind::Item)) {
                         b.top().loose = true;
                     }
@@ -1361,7 +1428,10 @@ impl Builder {
                     b.table = Some(TableBuilder { aligns: a, head: vec![], rows: vec![], row: vec![] });
                 }
                 Tag::TableHead | Tag::TableRow => {}
-                Tag::TableCell => b.inl.clear(),
+                Tag::TableCell => {
+                    b.inl.clear();
+                    b.hid_at = None;
+                }
                 Tag::Emphasis => b.cnt.italic += 1,
                 Tag::Strong => b.cnt.bold += 1,
                 Tag::Strikethrough => b.cnt.strike += 1,
@@ -1472,7 +1542,8 @@ impl Builder {
                 TagEnd::Image => {
                     if let Some((src, alt, _)) = b.in_image.take() {
                         let link = b.link.last().copied().unwrap_or(0);
-                        b.inl.push(Inline::Img { src, alt, w: None, link });
+                        let own = src.clone();
+                        b.push_img(Inline::Img { src, alt, w: None, link }, &own);
                     }
                 }
                 _ => {}
@@ -1511,7 +1582,7 @@ impl Builder {
                 b.inl.push(Inline::FootRef(n, l));
             }
             Event::SoftBreak => {
-                if b.in_image.is_none() {
+                if b.in_image.is_none() && b.hid_at.take() != Some(b.inl.len()) {
                     b.inl.push(Inline::Soft);
                 }
             }

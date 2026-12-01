@@ -64,6 +64,7 @@ The renderer. It turns Markdown into pixels and knows nothing about terminals. I
 - `math`: a TeX parser and box layout, with glyphs from the STIX fonts.
 - `mermaid`: Mermaid source to a bitmap, through mermaid-rs-renderer and resvg. No browser and no script.
 - `images`, `media`, `remote`: local and remote images. `media` decides which local files a page may show. `remote` fetches web images.
+- `scheme`: the light or dark image variant, from a `<picture>` source's media query, `srcset` and type, or GitHub's `#gh-dark-mode-only` and `#gh-light-mode-only` fragments. `doc` picks the variant for the theme's `color-scheme` while it parses, so the rest of the pipeline sees one image.
 - `svg`: SVG parsing and drawing, for SVG images, diagrams, and icons. `icons`: the alert and button icons.
 - `text`: fonts, text measuring, and text drawing. It is the platform seam for text, chosen by `cfg`: `text/coretext.rs` uses CoreText on macOS, and `text/cosmic.rs` uses cosmic-text on Linux. On Linux, generic families such as `system-ui` and `monospace` resolve through `fc-match`, with a fixed list of fonts when fontconfig is missing.
 - `layout` and `page`: a `Doc` to a `Page`. A `Page` is a display list of rects, text runs, images, and paths, plus what the viewer asks about: links, anchors, headings, buttons, wide blocks, and the page's text.
@@ -184,7 +185,7 @@ Each temp name holds the pid of the run that made it. A SIGKILL skips cleanup, a
 
 A Markdown file is untrusted input.
 
-- The engine doesn't run scripts. The raw HTML reader drops the contents of `<object>`, `<embed>`, and `<template>`. It shows `<script>`, `<style>`, `<iframe>`, and the other tags from GitHub's tag filter as plain text. Tags it knows, such as `<img>`, `<details>`, and `<kbd>`, change the page. A raw `<img>` follows the same image rules as a Markdown image. Tags it doesn't know don't change anything, and their text stays.
+- The engine doesn't run scripts. The raw HTML reader drops the contents of `<object>`, `<embed>`, and `<template>`. It shows `<script>`, `<style>`, `<iframe>`, and the other tags from GitHub's tag filter as plain text. Tags it knows, such as `<img>`, `<picture>`, `<details>`, and `<kbd>`, change the page. A raw `<img>`, and the `<source>` a `<picture>` picks, follow the same image rules as a Markdown image. Tags it doesn't know don't change anything, and their text stays.
 - Local images load only from inside one root folder: the nearest folder above the file that has `.git`, else the home folder when the file is under it, else the file's own folder. `render::media::confined_media` compares canonical paths, so a symlink or `..` can't leave it. An image inside an SVG draws only from a `data:` URL, so an SVG can't reach a file outside the root either.
 - Remote images never reach a private or reserved address. `remote::Checked` resolves each host, and each redirect, and refuses the host unless every address is public. The fetch then connects only to the addresses it checked, so a DNS answer that changes in between can't get through.
 - Text drawn in terminal cells has its control characters replaced, so a file can't inject escape sequences.

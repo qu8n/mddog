@@ -159,7 +159,7 @@ impl Engine {
         st.th = Theme::new(th);
         let (body, code) = (st.th.font_body.clone(), st.th.font_code.clone());
         st.fonts.set_families(body, code);
-        st.doc = Some(doc::parse_with(if src.trim().is_empty() { "*This file is empty.*" } else { src }, callouts));
+        st.doc = Some(doc::parse_for(if src.trim().is_empty() { "*This file is empty.*" } else { src }, callouts, th.dark));
         crate::trace::mark("parsed");
         st.images = Images::new(base.to_path_buf());
         st.images.offline = self.offline.get();
