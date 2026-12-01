@@ -50,6 +50,8 @@ pub struct Images {
     pub max_local: Option<u64>,
     /// Decoded bytes left for raster images. Past it, images show their alt text.
     pub budget: Option<u64>,
+    /// Applies an SVG's dark `prefers-color-scheme` styles, else its light ones.
+    pub dark: bool,
     fitted: HashMap<String, Vec<(u32, u32, Rc<Bitmap>)>>,
 }
 
@@ -76,19 +78,15 @@ impl From<Decoded> for Image {
     }
 }
 
-pub fn decode(data: &[u8]) -> Option<Image> {
-    decoded(data, false).map(Image::from)
-}
-
 /// `capped` limits the decoded size, for a preview nobody asked to load.
-fn decoded(data: &[u8], capped: bool) -> Option<Decoded> {
+fn decoded(data: &[u8], capped: bool, dark: bool) -> Option<Decoded> {
     let head = &data[..data.len().min(512)];
     let is_svg = std::str::from_utf8(head).map(|s| s.contains("<svg")).unwrap_or(false) || String::from_utf8_lossy(head).contains("<svg");
     if is_svg {
         if capped && data.len() > 1 << 20 {
             return None;
         }
-        return crate::render::svg::svg_tree(data).map(|t| Decoded::Svg(Box::new(t)));
+        return crate::render::svg::svg_tree(&crate::render::svg::for_scheme(data, dark)).map(|t| Decoded::Svg(Box::new(t)));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
     if capped {
@@ -109,10 +107,10 @@ fn decoded(data: &[u8], capped: bool) -> Option<Decoded> {
 }
 
 /// Confined to the repo, else home, else the folder; `/` starts at that root, and the query is dropped.
-fn local(dir: &Path, src: &str, max: Option<u64>) -> Option<Decoded> {
+fn local(dir: &Path, src: &str, max: Option<u64>, dark: bool) -> Option<Decoded> {
     let path = crate::render::media::confined_media(src, dir);
     let fits = |m: std::fs::Metadata| m.is_file() && max.is_none_or(|max| m.len() <= max);
-    path.filter(|p| std::fs::metadata(p).is_ok_and(fits)).and_then(|p| std::fs::read(p).ok()).and_then(|d| decoded(&d, max.is_some()))
+    path.filter(|p| std::fs::metadata(p).is_ok_and(fits)).and_then(|p| std::fs::read(p).ok()).and_then(|d| decoded(&d, max.is_some(), dark))
 }
 
 /// The image sources layout will ask for: all but those in closed `<details>`, which it lays out only once opened.
@@ -140,7 +138,7 @@ pub fn sources(blocks: &[Block], out: &mut Vec<String>) {
 impl Images {
     pub fn new(dir: PathBuf) -> Images {
         let (tx, rx) = channel();
-        Images { dir, map: HashMap::new(), tx, rx, stops: vec![], offline: false, max_local: None, budget: None, fitted: HashMap::new() }
+        Images { dir, map: HashMap::new(), tx, rx, stops: vec![], offline: false, max_local: None, budget: None, dark: false, fitted: HashMap::new() }
     }
 
     pub fn fitted(&mut self, src: &str, b: &Rc<Bitmap>, w: f32, h: f32) -> Rc<Bitmap> {
@@ -171,7 +169,7 @@ impl Images {
             };
         }
         if is_remote(src) && self.offline {
-            let d = crate::render::remote::cached_only(src).and_then(|d| decoded(&d, self.max_local.is_some()));
+            let d = crate::render::remote::cached_only(src).and_then(|d| decoded(&d, self.max_local.is_some(), self.dark));
             let state = self.spend(d).map_or(LoadState::Failed, |d| LoadState::Ready(d.into()));
             self.map.insert(src.to_string(), state);
             return self.get(src, wanted);
@@ -181,7 +179,7 @@ impl Images {
             wanted.push(src.to_string());
             return Status::Pending;
         }
-        let d = local(&self.dir, src, self.max_local);
+        let d = local(&self.dir, src, self.max_local, self.dark);
         match self.spend(d).map(Image::from) {
             Some(i) => {
                 self.map.insert(src.to_string(), LoadState::Ready(i.clone()));
@@ -207,14 +205,14 @@ impl Images {
         let workers = std::thread::available_parallelism().map_or(4, usize::from).min(srcs.len()).min(cap);
         let next = AtomicUsize::new(0);
         let left = std::sync::atomic::AtomicU64::new(self.budget.unwrap_or(u64::MAX));
-        let (dir, srcs_ref, next_ref, max, left_ref) = (&self.dir, &srcs, &next, self.max_local, &left);
+        let (dir, srcs_ref, next_ref, max, left_ref, dark) = (&self.dir, &srcs, &next, self.max_local, &left, self.dark);
         let done: Vec<(usize, Option<Decoded>)> = std::thread::scope(|s| {
             let work = move || {
                 let mut got = vec![];
                 loop {
                     let i = next_ref.fetch_add(1, Ordering::Relaxed);
                     let Some(src) = srcs_ref.get(i) else { break got };
-                    let d = local(dir, src, max).filter(|d| {
+                    let d = local(dir, src, max, dark).filter(|d| {
                         let cost = if let Decoded::Raster(b) = d { b.px.len() as u64 } else { 0 };
                         left_ref.try_update(Ordering::Relaxed, Ordering::Relaxed, |l| l.checked_sub(cost)).is_ok()
                     });
@@ -269,7 +267,7 @@ impl Images {
         let mut any = false;
         while let Ok((u, d)) = self.rx.try_recv() {
             // a failed fetch looks the same as a pending one: no relayout
-            match d.and_then(|d| decode(&d)) {
+            match d.and_then(|d| decoded(&d, false, self.dark)).map(Image::from) {
                 Some(i) => {
                     self.map.insert(u, LoadState::Ready(i));
                     any = true;
@@ -323,6 +321,24 @@ mod tests {
     }
 
     #[test]
+    fn an_svg_decodes_with_the_scheme_styles() {
+        let dir = std::env::temp_dir().join(format!("mddog-svg-scheme-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let svg =
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="2" height="2"><style>rect{fill:#fff} @media (prefers-color-scheme: dark){rect{fill:#000}}</style><rect width="2" height="2"/></svg>"#;
+        std::fs::write(dir.join("s.svg"), svg).unwrap();
+        for (dark, want) in [(false, 255), (true, 0)] {
+            let mut images = super::Images::new(dir.clone());
+            images.dark = dark;
+            images.prefetch(vec!["s.svg".into()]);
+            let Some(super::LoadState::Ready(super::Image::Svg(t))) = images.map.get("s.svg") else { panic!("dark: {dark}: not decoded") };
+            let px = crate::render::svg::render_svg(t, 2, 2).unwrap().px;
+            assert_eq!(px[..4], [want, want, want, 255], "dark: {dark}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn offline_skips_local_images_over_the_cap() {
         use super::{Images, Status};
         let dir = std::env::temp_dir().join(format!("mddog-imgcap-{}", std::process::id()));
@@ -344,8 +360,8 @@ mod tests {
         // 20000x1 px compresses to almost nothing but is far wider than any preview needs.
         let wide = png(20_000, 1, &vec![255; 80_000]).unwrap();
         assert!(wide.len() < 1 << 20);
-        assert!(super::decoded(&wide, true).is_none());
-        assert!(super::decoded(&wide, false).is_some());
+        assert!(super::decoded(&wide, true, false).is_none());
+        assert!(super::decoded(&wide, false, false).is_some());
     }
 
     #[test]
@@ -392,7 +408,7 @@ mod tests {
             svg.push_str("<rect width='1' height='1'/>");
         }
         svg.push_str("</svg>");
-        assert!(super::decoded(svg.as_bytes(), true).is_none());
-        assert!(super::decoded(svg.as_bytes(), false).is_some());
+        assert!(super::decoded(svg.as_bytes(), true, false).is_none());
+        assert!(super::decoded(svg.as_bytes(), false, false).is_some());
     }
 }

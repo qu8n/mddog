@@ -166,6 +166,7 @@ impl Engine {
         // A preview loads without anyone asking, so an offline engine skips huge local images.
         st.images.max_local = self.offline.get().then_some(16 << 20);
         st.images.budget = self.offline.get().then_some(256 << 20);
+        st.images.dark = th.dark;
         let State { doc, images, th, .. } = &mut *st;
         if let Some(doc) = doc {
             let mut srcs = vec![];

@@ -721,3 +721,21 @@ fn a_theme_change_picks_the_picture_again() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn an_svg_draws_its_dark_styles_under_a_dark_theme() {
+    // Each scheme's fill contrasts with its own page, so a missing image shows.
+    let dir = std::env::temp_dir().join(format!("mddog-svg-scheme-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let svg =
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="80" height="40"><style>rect{fill:#000} @media (prefers-color-scheme: dark){rect{fill:#fff}}</style><rect width="80" height="40"/></svg>"#;
+    std::fs::write(dir.join("logo.svg"), svg).unwrap();
+    let e = Engine::new(640.0, 2.0, false);
+    for (theme, want) in [("github-light", 0.0), ("github-dark", 255.0), ("github-light", 0.0)] {
+        e.load("![logo](logo.svg)\n", &dir, false, mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
+        let b = e.layout().blocks[0];
+        let (lo, hi) = lum_range(&e, [28.0, b.top + 2.0, 16.0, 10.0]);
+        assert!((lo - want).abs() < 2.0 && (hi - want).abs() < 2.0, "{theme}: {lo:.0}..{hi:.0}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

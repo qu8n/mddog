@@ -22,3 +22,7 @@ The magenta "bad dog" image is the `<img>` fallback, which shows only when no `<
   <img alt="The light variant" src="light.svg#gh-light-mode-only">
   <img alt="The dark variant" src="dark.svg#gh-dark-mode-only">
 </p>
+
+## An SVG with `@media (prefers-color-scheme: …)` styles
+
+![One SVG with light and dark styles](logo.svg)
