@@ -85,6 +85,7 @@ New in this round. Rex reports `TERM_PROGRAM=rex` and speaks the kitty graphics 
 
 - Alone: all 12 checks pass, including `Cmd-c`. `G` settles in under 1 s.
 - Rex's own panes and tabs: a split lays mddog out again at the narrower width, with the image inside its pane. A new tab doesn't show any image from mddog's tab. Zoom Pane couldn't be tested. Rex's pane focus moved to the other pane after a tab closed, which is a Rex quirk.
+- Light and dark, on a Linux Rex server with an iPad client: a pane answers OSC 11 with `rgb:ffff/ffff/ffff` and `CSI ? 997 ; 2 n` under a light client theme, and `rgb:0e0e/1111/1717` and `CSI ? 997 ; 1 n` under a dark one. With mode 2031 on, a switch of the client's theme sends `CSI ? 997 n` unprompted, and OSC 11 then answers the new background. A new pane answers `CSI ? 997 ; 1 n` and ignores OSC 11 for about its first 0.6 s.
 
 ## Linux
 

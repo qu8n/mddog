@@ -29,6 +29,8 @@ const COPY_FEEDBACK: Duration = Duration::from_secs(2);
 const NOTICE: Duration = Duration::from_secs(3);
 const UNKNOWN_KEYS_NOTICE: Duration = Duration::from_secs(10);
 const PROBE_WAIT: Duration = Duration::from_secs(1);
+/// When a start with no background answer asks for the scheme again.
+const SCHEME_REASK: Duration = Duration::from_secs(1);
 const CLICK_AGAIN: Duration = Duration::from_millis(300);
 /// The time between a glide's frames.
 const GLIDE_FRAME: Duration = Duration::from_millis(8);
@@ -300,6 +302,8 @@ pub struct Viewer {
     born: Instant,
     /// When the last resize not yet taken was sent: the size read then is the one it sent.
     resize_sent: Option<Instant>,
+    /// When to ask for the scheme again, after a start with no background answer.
+    scheme_due: Option<Instant>,
 }
 
 pub fn run(file: PathBuf, stdin: bool) -> i32 {
@@ -362,8 +366,9 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
             }));
         })
     });
-    // The first read of the macOS appearance takes about 2 ms, so make it while the file renders.
+    // The macOS appearance (about 2 ms) and the Linux portal (up to 500 ms) are read while the file renders.
     std::thread::spawn(appearance::system_dark);
+    let desktop = std::thread::spawn(appearance::desktop_dark);
     std::thread::spawn(screen::display_scale);
     std::thread::spawn(crate::render::text::warm);
     std::thread::spawn(crate::render::svg::warm);
@@ -408,9 +413,15 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     let engine = Engine::new(800.0, first_scale, config::font_smoothing());
     trace::mark("engine created");
     engine.set_display_p3(probe.display_p3());
-    if let Some(dark) = probe.dark {
-        shown.set_dark(dark);
+    match probe.dark {
+        Some(dark) => shown.set_dark(dark),
+        None => {
+            if let Ok(Some(dark)) = desktop.join() {
+                shown.set_host(dark);
+            }
+        }
     }
+    let scheme_due = (!probe.background).then(|| Instant::now() + SCHEME_REASK);
     let refusal = if probe.no_graphics() {
         Some(format!("mdd: this terminal can't show images so it can't show the page. mddog needs the Kitty graphics protocol: use {SUPPORTED}."))
     } else {
@@ -491,6 +502,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         last_jump: None,
         born: Instant::now(),
         resize_sent: None,
+        scheme_due,
         resize: app::Debounce::default(),
         quit: false,
         opened: picker.is_none(),
@@ -593,7 +605,7 @@ impl Viewer {
             } else {
                 Duration::from_millis(400)
             };
-            for due in self.copy_until.iter().chain(&self.notice_until).chain(&self.links_due) {
+            for due in self.copy_until.iter().chain(&self.notice_until).chain(&self.links_due).chain(&self.scheme_due) {
                 timeout = timeout.min(due.saturating_duration_since(Instant::now()));
             }
             let mut events = Vec::new();
@@ -634,6 +646,12 @@ impl Viewer {
             if self.links_due.is_some_and(|due| Instant::now() >= due) {
                 self.links_due = None;
                 self.relink();
+            }
+            if self.scheme_due.is_some_and(|due| Instant::now() >= due) {
+                self.scheme_due = None;
+                if !self.probe.background {
+                    self.ask_scheme();
+                }
             }
             self.tick();
             // The page moved or changed under a still pointer, so what it hovers may have changed.
@@ -677,6 +695,9 @@ impl Viewer {
             }
             Event::Scheme(dark) | Event::Background(dark) => {
                 self.shown.set_dark(dark);
+                if let Some(l) = &self.loader {
+                    l.tune(self.scale, (self.cell_w, self.cell_h), self.size, self.shown);
+                }
                 if self.listing {
                     return true;
                 }
@@ -909,7 +930,7 @@ impl Viewer {
                 self.notify(&n);
                 false
             }
-            // The help takes the page's colors. When the macOS appearance changed since the page was
+            // The help takes the page's colors. When the light or dark setting changed since the page was
             // drawn, reload it first; the reload draws the help.
             Action::Help if self.theme_stale() => {
                 self.rerender_keep();
@@ -1660,7 +1681,7 @@ impl Viewer {
     }
 
     /// Lays the loaded page out again at the new terminal size, without a reload. Returns false
-    /// when only a reload gives the right result: the file changed, the macOS appearance changed
+    /// when only a reload gives the right result: the file changed, the light or dark setting changed
     /// under a light and dark theme pair, a diagram is expanded, or a click or a selection changed the page.
     fn resize_in_place(&mut self) -> bool {
         if self.app.expanded || self.touched || self.theme_stale() || !self.loaded || self.engine.has_selection() {
@@ -2035,6 +2056,7 @@ impl Viewer {
             } else if !self.resize_in_place() {
                 self.rerender_keep();
             }
+            self.ask_scheme();
         }
         if self.app.themes.is_some() && app::toc_width(self.size.cols) == 0 {
             self.act(Action::CloseThemes);
@@ -2081,6 +2103,11 @@ impl Viewer {
         trace::mark("late content settled");
     }
 
+    fn ask_scheme(&mut self) {
+        self.tty.write(term::scheme_ask(self.probe.background).as_bytes());
+        self.tty.flush();
+    }
+
     fn leave_screen(&mut self) {
         self.paused.store(true, Ordering::SeqCst);
         // Past one input poll, the input thread has seen `paused` and leaves the editor's keys alone.
@@ -2102,6 +2129,7 @@ impl Viewer {
     fn enter_screen(&mut self, read: bool) {
         let _ = self.tty.raw();
         self.tty.write(term::enter(self.probe.pixel_mouse).as_bytes());
+        self.tty.write(term::BACKGROUND_QUERY.as_bytes());
         self.tty.flush();
         self.titled.clear();
         let pending: Vec<Event> = std::iter::from_fn(|| self.rx.try_recv().ok()).filter(|e| !matches!(e, Event::FileChanged)).collect();

@@ -5,7 +5,7 @@
 # default, both named when mddog starts. A wrong type, a bad number, or a missing theme file stops
 # mddog with an error that names the key.
 
-# One theme, such as "github-dark", or one for each macOS appearance as below.
+# One theme, such as "github-dark", or one for light and one for dark, as below.
 # A theme is a built-in name (github-light, github-dark, obsidian-light, obsidian-dark)
 # or a path to a theme file (any value that ends in .css or contains /). "light:obsidian-light,dark:obsidian-dark" looks like Obsidian.
 # A theme file sets colors, fonts, sizes, weights and a layout (github or obsidian) as tokens. A relative path starts from the config folder,

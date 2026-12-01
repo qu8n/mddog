@@ -60,7 +60,7 @@ pub fn run(file: PathBuf, cols: u16, webp: bool) -> i32 {
     let engine = Engine::new(800.0, crate::term::screen::display_scale(), crate::config::font_smoothing());
     let mut shown = crate::appearance::Shown::new(&crate::config::get().themes);
     if let Ok(Some(dark)) = desktop.join() {
-        shown.set_dark(dark);
+        shown.set_host(dark);
     }
     let scale = engine.scale.get();
     // The desktop pane, which asks for WebP, lays the page out at its own cell, whatever terminal Claude Code was

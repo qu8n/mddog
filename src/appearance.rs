@@ -6,12 +6,13 @@ pub struct Shown {
     light: &'static Theme,
     dark: Option<&'static Theme>,
     fixed: Option<&'static Theme>,
-    told_dark: bool,
+    terminal: Option<bool>,
+    host: Option<bool>,
 }
 
 impl Shown {
     pub fn new(themes: &Themes) -> Shown {
-        Shown { light: themes.light, dark: themes.dark, fixed: None, told_dark: false }
+        Shown { light: themes.light, dark: themes.dark, fixed: None, terminal: None, host: None }
     }
 
     pub fn theme(&self) -> &'static Theme {
@@ -23,11 +24,19 @@ impl Shown {
     }
 
     pub fn is_dark(&self) -> bool {
-        if cfg!(target_os = "macos") { system_dark() } else { self.told_dark }
+        self.terminal.unwrap_or_else(|| self.host_dark())
+    }
+
+    fn host_dark(&self) -> bool {
+        if cfg!(target_os = "macos") { system_dark() } else { self.host.unwrap_or(false) }
     }
 
     pub fn set_dark(&mut self, dark: bool) {
-        self.told_dark = dark;
+        self.terminal = Some(dark);
+    }
+
+    pub fn set_host(&mut self, dark: bool) {
+        self.host = Some(dark);
     }
 
     pub fn fixed(&self) -> Option<&'static Theme> {
@@ -142,12 +151,22 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn the_terminal_answer_picks_the_dark_theme() {
         let mut s = Shown::new(&themes(true));
+        s.set_dark(false);
         assert!(std::ptr::eq(s.theme(), crate::theme::builtin("github-light").unwrap()));
         s.set_dark(true);
         assert!(std::ptr::eq(s.theme(), crate::theme::builtin("github-dark").unwrap()));
+    }
+
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn the_desktop_setting_decides_until_the_terminal_answers() {
+        let mut s = Shown::new(&themes(true));
+        s.set_host(true);
+        assert!(std::ptr::eq(s.theme(), crate::theme::builtin("github-dark").unwrap()));
+        s.set_dark(false);
+        assert!(std::ptr::eq(s.theme(), crate::theme::builtin("github-light").unwrap()));
     }
 
     #[test]

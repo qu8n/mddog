@@ -10,8 +10,18 @@ use std::time::{Duration, Instant};
 /// The terminal's answer to the viewer's probe, for a cell `(width, height)` device pixels big. It answers all three
 /// graphics queries: with one missing, the probe waits out its grace for it, and a resize sent in that wait comes
 /// before the viewer reads its first size.
-fn probe_reply((w, h): (u16, u16)) -> Vec<u8> {
-    format!("\x1b]11;rgb:0a0a/0a0a/0f0f\x1b\\\x1b[6;{h};{w}t\x1bP>|libghostty\x1b\\\x1b[?2026;2$y\x1b_Gi=4001;OK\x1b\\\x1b_Gi=4002;EINVAL\x1b\\\x1b_Gi=4003;EINVAL\x1b\\\x1b[?62;22c").into_bytes()
+fn probe_reply(cell: (u16, u16)) -> Vec<u8> {
+    [b"\x1b]11;rgb:0a0a/0a0a/0f0f\x1b\\".as_slice(), &silent_probe_reply(cell)].concat()
+}
+
+/// `probe_reply` with no background answer.
+fn silent_probe_reply((w, h): (u16, u16)) -> Vec<u8> {
+    format!("\x1b[6;{h};{w}t\x1bP>|libghostty\x1b\\\x1b[?2026;2$y\x1b_Gi=4001;OK\x1b\\\x1b_Gi=4002;EINVAL\x1b\\\x1b_Gi=4003;EINVAL\x1b\\\x1b[?62;22c").into_bytes()
+}
+
+/// A new Rex pane's answer: a dark scheme report and no background.
+fn rex_probe_reply(cell: (u16, u16)) -> Vec<u8> {
+    [b"\x1b[?997;1n".as_slice(), &silent_probe_reply(cell)].concat()
 }
 
 /// How long a test waits on the viewer before it fails. Waits end as soon as their condition holds, so a passing run
@@ -812,7 +822,6 @@ impl Drop for Appearance {
 }
 
 #[test]
-#[cfg(not(target_os = "macos"))]
 fn help_follows_the_terminal_scheme() {
     let dir = scratch("scheme");
     std::fs::write(dir.join("mddog/config.toml"), "theme = \"light:github-light,dark:obsidian-dark\"\n").unwrap();
@@ -838,7 +847,6 @@ fn help_follows_the_terminal_scheme() {
 }
 
 #[test]
-#[cfg(not(target_os = "macos"))]
 fn a_scheme_change_under_the_file_list_waits_for_a_page() {
     let dir = scratch("scheme-list");
     std::fs::create_dir_all(dir.join(".git")).unwrap();
@@ -882,7 +890,7 @@ fn help_follows_an_appearance_change() {
     std::fs::write(dir.join("mddog/config.toml"), "theme = \"light:github-light,dark:obsidian-dark\"\n").unwrap();
     let mac = Appearance::new(&dir);
     mac.set("Light");
-    let Viewer { mut child, mut tty, out } = start_exe(&mac.0, &[GFM], None, 100, (18, 38), &[("XDG_CONFIG_HOME", dir.to_str().unwrap())], false);
+    let Viewer { mut child, mut tty, out } = start_replying(&mac.0, &[GFM], None, 100, (18, 38), silent_probe_reply((18, 38)), &[("XDG_CONFIG_HOME", dir.to_str().unwrap())], false);
     wait_for(&out, 0, b"a=p,");
     mac.set("Dark");
     std::thread::sleep(Duration::from_millis(500));
@@ -897,6 +905,107 @@ fn help_follows_an_appearance_change() {
     drop(mac);
     let _ = std::fs::remove_dir_all(&dir);
     assert!(dark, "help kept the light theme after the appearance turned dark");
+}
+
+/// Whether help draws in `theme` under the light and dark pair, after `step`.
+fn help_draws_in(name: &str, theme: &str, exe: &std::path::Path, reply: Vec<u8>, env: &[(&str, &str)], step: impl FnOnce(&mut std::fs::File, &Mutex<Vec<u8>>)) -> bool {
+    let dir = scratch(name);
+    std::fs::write(dir.join("mddog/config.toml"), "theme = \"light:github-light,dark:obsidian-dark\"\n").unwrap();
+    let env: Vec<(&str, &str)> = [("XDG_CONFIG_HOME", dir.to_str().unwrap())].into_iter().chain(env.iter().copied()).collect();
+    let Viewer { mut child, mut tty, out } = start_replying(exe, &[GFM], None, 100, (18, 38), reply, &env, false);
+    wait_for(&out, 0, b"a=p,");
+    step(&mut tty, &out);
+    let before = out.lock().unwrap().len();
+    tty.write_all(b"?").unwrap();
+    let keys = wait_for(&out, before, b"Press ? or Esc");
+    let clear = format!("{}\x1b[H\x1b[J", mddog::theme::builtin(theme).unwrap().palette.reset());
+    let drawn = find(&out.lock().unwrap()[before..keys], clear.as_bytes()).is_some();
+    tty.write_all(b"q").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    drawn
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn the_terminal_answer_beats_the_macos_setting() {
+    let dir = scratch("beats-macos");
+    let mac = Appearance::new(&dir);
+    mac.set("Dark");
+    let reply = [b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\".as_slice(), &silent_probe_reply((18, 38))].concat();
+    let light = help_draws_in("beats-macos-run", "github-light", &mac.0, reply, &[], |_, _| {});
+    drop(mac);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(light, "a light terminal showed the dark theme under a dark macOS");
+}
+
+#[test]
+#[cfg(not(target_os = "macos"))]
+fn the_desktop_setting_decides_when_the_terminal_is_silent() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = scratch("portal");
+    let gdbus = dir.join("gdbus");
+    std::fs::write(&gdbus, "#!/bin/sh\ncase \"$*\" in\n*NameHasOwner*) echo '(true,)' ;;\n*Settings.Read*) echo '(<<uint32 1>>,)' ;;\nesac\n").unwrap();
+    std::fs::set_permissions(&gdbus, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = format!("{}:{}", dir.display(), std::env::var("PATH").unwrap_or_default());
+    let dark = help_draws_in("portal-run", "obsidian-dark", env!("CARGO_BIN_EXE_mdd").as_ref(), silent_probe_reply((18, 38)), &[("PATH", &path)], |_, _| {});
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(dark, "a silent terminal did not take the desktop's dark setting");
+}
+
+#[test]
+fn a_late_scheme_report_corrects_a_stale_answer() {
+    let light = help_draws_in("late-report", "github-light", env!("CARGO_BIN_EXE_mdd").as_ref(), rex_probe_reply((18, 38)), &[], |tty, _| {
+        tty.write_all(b"\x1b[?997;2n").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    assert!(light, "a later light report kept the stale dark theme");
+}
+
+#[test]
+fn a_terminal_with_no_background_answer_is_asked_again() {
+    let light = help_draws_in("asked-again", "github-light", env!("CARGO_BIN_EXE_mdd").as_ref(), rex_probe_reply((18, 38)), &[], |tty, out| {
+        let probed = wait_for(out, 0, b"\x1b[c");
+        wait_for(out, probed, b"\x1b]11;?");
+        tty.write_all(b"\x1b]11;rgb:ffff/ffff/ffff\x1b\\").unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+    });
+    assert!(light, "the viewer did not ask for the background again, or kept the stale dark theme");
+}
+
+#[test]
+fn a_resize_asks_the_scheme_again() {
+    let dir = scratch("resize-scheme");
+    let trace = dir.join("trace.log");
+    let Viewer { mut child, tty, out } = open(GFM, 100, &[("MDDOG_TRACE", trace.to_str().unwrap())]);
+    wait_trace(&trace, "mark first paint sent");
+    let before = out.lock().unwrap().len();
+    resize(&tty, libc::winsize { ws_row: 30, ws_col: 90, ws_xpixel: 90 * 18, ws_ypixel: 30 * 38 });
+    wait_trace(&trace, "mark resize");
+    let asked = wait_for(&out, before, b"\x1b]11;?");
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(asked > before);
+}
+
+#[test]
+fn a_return_from_the_editor_asks_the_background_again() {
+    let dir = scratch("edit-scheme");
+    let file = dir.join("a.md");
+    std::fs::write(&file, "# One\n").unwrap();
+    let env = [("XDG_CONFIG_HOME", dir.to_str().unwrap()), ("EDITOR", "true")];
+    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &env);
+    wait_for(&out, 0, b"a=p,");
+    tty.write_all(b"e").unwrap();
+    let left = wait_for(&out, 0, b"\x1b[?1049l");
+    let back = wait_for(&out, left, b"\x1b[?1049h");
+    let asked = wait_for(&out, back, b"\x1b]11;?");
+    tty.write_all(b"q").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(asked > back);
 }
 
 #[test]

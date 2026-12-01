@@ -43,9 +43,10 @@ The value can be one theme, like `theme = "github-dark"`.
 
 Or it can be a `light` and `dark` pair, like `theme = "light:obsidian-light,dark:obsidian-dark"`. When this is set, the theme:
 
-- **On macOS:** follows the [macOS appearance](https://support.apple.com/guide/mac-help/mchl52e1c2d2/mac) setting. Light mode automatically uses the `light` theme, and dark mode the `dark` theme
-- **On Linux:** follows the terminal's light or dark mode
-- **Claude Code plugin:** follows the desktop's setting
+- **In the terminal:** follows the terminal's light or dark mode, on macOS and Linux. A terminal that answers neither query below falls back to the system setting ([macOS appearance](https://support.apple.com/guide/mac-help/mchl52e1c2d2/mac), or the desktop's color scheme on Linux), and then to light
+- **Claude Code plugin:** follows the system setting, or light when there is none
+
+mddog asks the terminal for its background color ([OSC 11](https://invisible-island.net/xterm/ctlseqs/ctlseqs.html#h3-Operating-System-Commands)) and its color scheme ([`CSI ? 996 n`, and mode 2031 for changes](https://contour-terminal.org/vt-extensions/color-palette-update-notifications/)) at startup, after a resize, and after you return from the editor or Ctrl-z, and a terminal that reports its own changes switches the page at once. A terminal that follows the system without reporting it, such as WezTerm, switches the page on the next resize or return from the editor, not when the system setting changes.
 
 A theme can be a built-in name or a path to a custom theme file:
 

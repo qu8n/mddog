@@ -244,7 +244,7 @@ impl Tty {
         let _ = crate::tmp::write_private(std::path::Path::new(&temp_path), &[0, 0, 0]);
         let b64 = |s: &str| kitty::base64(s.as_bytes());
         let q = format!(
-            "\x1b[16t\x1b[>0q\x1b[?2026$p\x1b[?1016$p{SCHEME_QUERY}\x1b_Gi=4001,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=4002,s=1,v=1,a=q,t=s,f=24;{}\x1b\\\x1b_Gi=4003,s=1,v=1,a=q,t=t,f=24;{}\x1b\\\x1b[c",
+            "\x1b[16t\x1b[>0q\x1b[?2026$p\x1b[?1016$p{BACKGROUND_QUERY}\x1b_Gi=4001,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b_Gi=4002,s=1,v=1,a=q,t=s,f=24;{}\x1b\\\x1b_Gi=4003,s=1,v=1,a=q,t=t,f=24;{}\x1b\\\x1b[c",
             b64(&shm_name),
             b64(&temp_path)
         );
@@ -264,18 +264,8 @@ impl Tty {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
-const SCHEME_QUERY: &str = "\x1b]11;?\x1b\\";
-#[cfg(target_os = "macos")]
-const SCHEME_QUERY: &str = "";
-#[cfg(not(target_os = "macos"))]
 const SCHEME_ON: &str = "\x1b[?2031h\x1b[?996n";
-#[cfg(not(target_os = "macos"))]
 const SCHEME_OFF: &str = "\x1b[?2031l";
-#[cfg(target_os = "macos")]
-const SCHEME_ON: &str = "";
-#[cfg(target_os = "macos")]
-const SCHEME_OFF: &str = "";
 
 fn scheme(params: &str) -> Option<bool> {
     match params {
@@ -286,6 +276,12 @@ fn scheme(params: &str) -> Option<bool> {
 }
 
 pub const BACKGROUND_QUERY: &str = "\x1b]11;?\x1b\\";
+const SCHEME_REQUERY: &str = "\x1b[?996n\x1b]11;?\x1b\\";
+
+/// Asks for the scheme again: the background alone once the terminal has answered it.
+pub fn scheme_ask(background: bool) -> &'static str {
+    if background { BACKGROUND_QUERY } else { SCHEME_REQUERY }
+}
 
 fn dark_background(s: &str) -> Option<bool> {
     let rgb = s.split("]11;rgb:").nth(1)?;
@@ -819,10 +815,16 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "macos"))]
     fn entering_asks_for_scheme_reports_and_the_scheme() {
         assert!(enter(false).contains("\x1b[?2031h\x1b[?996n"), "a return from the editor would miss a scheme change");
         assert!(leave().contains("\x1b[?2031l"));
+    }
+
+    #[test]
+    fn a_requery_skips_the_scheme_report_once_the_background_answered() {
+        assert_eq!(scheme_ask(true), BACKGROUND_QUERY);
+        assert_eq!(scheme_ask(false), SCHEME_REQUERY);
+        assert_eq!(SCHEME_REQUERY, format!("\x1b[?996n{BACKGROUND_QUERY}"));
     }
 
     #[test]

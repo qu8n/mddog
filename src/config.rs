@@ -305,7 +305,7 @@ impl TryFrom<i64> for MaxWidth {
     }
 }
 
-/// The `theme` key: one theme, or one for each macOS appearance.
+/// The `theme` key: one theme, or one for light and one for dark.
 #[derive(Deserialize, Debug, Clone, PartialEq)]
 #[serde(try_from = "String")]
 pub enum ThemeSpec {
@@ -376,7 +376,7 @@ impl ThemeSpec {
     }
 }
 
-/// The themes in use: `dark` is set when the theme follows the macOS appearance.
+/// The themes in use: `dark` is set when the theme follows light or dark.
 #[derive(Debug, PartialEq)]
 pub struct Themes {
     pub light: &'static Theme,
@@ -662,13 +662,7 @@ pub fn font_smoothing() -> bool {
     *SYSTEM.get_or_init(system_smoothing)
 }
 
-#[cfg(target_os = "macos")]
-const FOLLOW_LABEL: &str = "Follow macOS";
-#[cfg(target_os = "macos")]
-const APPEARANCE: &str = "macOS";
-#[cfg(not(target_os = "macos"))]
 const FOLLOW_LABEL: &str = "Follow terminal";
-#[cfg(not(target_os = "macos"))]
 const APPEARANCE: &str = "terminal's";
 
 #[cfg(not(target_os = "macos"))]
