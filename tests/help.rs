@@ -542,9 +542,10 @@ fn a_rex_placeholder_size_at_launch_is_no_font_zoom() {
     let Viewer { mut child, tty, out } = start_sized(env!("CARGO_BIN_EXE_mdd").as_ref(), &[GFM], None, size, probe_reply((8, 16)), &env, false);
     wait_trace(&trace, "size read");
     resize(&tty, libc::winsize { ws_row: 40, ws_col: 100, ws_xpixel: 100 * 18, ws_ypixel: 40 * 38 });
-    wait_trace(&trace, "mark resize");
+    // may land in the first paint
+    wait_trace(&trace, "mark size 100x40 cells");
     wait_for(&out, 0, b"a=p,");
-    let shown = page_after(&trace, "mark resize");
+    let shown = page_after(&trace, "mark size 100x40 cells");
     let _ = child.kill();
     let _ = std::fs::remove_dir_all(&dir);
     assert_eq!(shown, (2.0, 900.0), "the first real size was taken as a font zoom");
