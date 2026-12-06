@@ -73,3 +73,19 @@ narrow_position = "bottom"
 # narrow_size = "50%"
 # false starts with the preview hidden, and Ctrl-t shows it.
 show_by_default = true
+
+# Change which keys run the viewer's commands. List a command with the keys you want for it.
+# The list replaces that command's own keys, and commands you leave out keep theirs.
+# A key you give one command is taken from any other command that had it.
+# A key listed under two commands runs neither, and mddog names it when it starts.
+# An empty list turns a command off. Keys are written as ? shows them: b, B, Ctrl-b, PgUp, PgDn,
+# Space, Backspace, Home, End, Up, Down, Left, Right, or two characters such as gg.
+# Ctrl-c and Ctrl-z can't be moved, and Ctrl-c quits from the page and from help.
+# Enter, Esc, the digits, the mouse, the find prompt, the link labels, the theme list
+# and the file list keep their own keys.
+# Commands: line_down, line_up, half_down, half_up, screen_down, screen_up, top, bottom,
+# scroll_left, scroll_right, back, find, next_match, prev_match, toggle_toc, next_section,
+# prev_section, toc_down, toc_up, file_picker, edit, copy_source, link_labels, toggle_wrap, toggle_gutter,
+# theme_picker, help, quit.
+# [keys]
+# screen_up = ["PgUp", "Ctrl-b", "b"]

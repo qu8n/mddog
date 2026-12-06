@@ -1,3 +1,4 @@
+use super::keys::{Bind, Cmd, Keymap, Look};
 use super::labels::{self, Labels};
 use crate::term::Key;
 
@@ -122,10 +123,7 @@ pub enum OnClick {
 }
 
 /// A bottom-row hint: its label, what it does, and the key a click sends.
-pub type Hint = (&'static str, &'static str, Key);
-
-/// The quit hint, which a click runs only when it comes twice.
-pub const QUIT: Hint = ("q", "quit", Key::Char('q'));
+pub type Hint = (String, &'static str, Bind);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Heading {
@@ -213,9 +211,15 @@ pub struct App {
     prefix: Option<char>,
     numkey: Option<(char, usize)>,
     reverse: bool,
+    pub keys: Keymap,
 }
 
 impl App {
+    pub fn with_keys(mut self, keys: Keymap) -> App {
+        self.keys = keys;
+        self
+    }
+
     pub fn max_scroll(&self) -> u32 {
         (self.doc_rows + PADDING_ROWS).saturating_sub(self.viewport)
     }
@@ -358,7 +362,7 @@ impl App {
     }
 
     pub fn replace(&mut self, mut next: App) -> App {
-        (next.wrap, next.gutter, next.toc_visible, next.themes) = (self.wrap, self.gutter, self.toc_visible, self.themes.take());
+        (next.wrap, next.gutter, next.toc_visible, next.themes, next.keys) = (self.wrap, self.gutter, self.toc_visible, self.themes.take(), self.keys.clone());
         std::mem::replace(self, next)
     }
 
@@ -465,7 +469,8 @@ impl App {
             return vec![Action::Status];
         }
         if self.last_query.is_empty() {
-            return vec![Action::Notice("No query yet. Press / to find".into())];
+            let how = self.keys.binds(Cmd::Find).next().map(|b| format!(". Press {} to find", b.name())).unwrap_or_default();
+            return vec![Action::Notice(format!("No query yet{how}"))];
         }
         self.query = self.last_query.clone();
         vec![Action::Search(self.query.clone())]
@@ -508,7 +513,14 @@ impl App {
     /// Whether a key moves the view at once, ending a glide even when it doesn't scroll: a row or wheel step,
     /// or a step between matches.
     pub fn instant(&self, key: Key) -> bool {
-        self.prompt.is_none() && (matches!(scroll_step(key), Some((Step::Row | Step::Wheel, _))) || matches!(key, Key::Char('n' | 'N') | Key::Enter))
+        if self.prompt.is_some() {
+            return false;
+        }
+        let cmd = match self.keys.look(self.prefix, key) {
+            Look::Cmd(c) => Some(c),
+            _ => None,
+        };
+        matches!(key, Key::WheelUp(..) | Key::WheelDown(..) | Key::Enter) || matches!(cmd, Some(Cmd::LineDown | Cmd::LineUp | Cmd::NextMatch | Cmd::PrevMatch))
     }
 
     fn rows(&self, step: Step) -> u32 {
@@ -520,23 +532,27 @@ impl App {
         }
     }
 
+    pub fn quits(&self, key: Key) -> bool {
+        key == Key::Ctrl('c') || self.keys.key(key) == Some(Cmd::Quit)
+    }
+
+    pub fn quits_bind(&self, b: Bind) -> bool {
+        b == Bind::One(Key::Ctrl('c')) || self.keys.get(b) == Some(Cmd::Quit)
+    }
+
+    pub fn press(&mut self, b: Bind) -> Vec<Action> {
+        b.keys().into_iter().flat_map(|k| self.handle(k)).collect()
+    }
+
+    pub fn back(&mut self) -> Vec<Action> {
+        let a = self.go_back();
+        glide(a)
+    }
+
     pub fn handle(&mut self, key: Key) -> Vec<Action> {
-        let key = if key == Key::Ctrl('t') && self.prompt.is_none() { Key::Char('t') } else { key };
         let instant = self.instant(key) || self.prompt.is_some();
-        let leave =
-            self.themes.is_some() && self.labels.is_none() && self.prompt.is_none() && !self.help && !self.expanded && (key == Key::Ctrl('p') || (key == Key::Char('t') && !self.entries.is_empty()));
-        let mut a = self.handle_key(key);
-        if leave {
-            a.insert(0, Action::DropThemes);
-        }
-        if !instant {
-            for x in &mut a {
-                if *x == Action::Scroll {
-                    *x = Action::Glide;
-                }
-            }
-        }
-        a
+        let a = self.handle_key(key);
+        if instant { a } else { glide(a) }
     }
 
     fn handle_key(&mut self, key: Key) -> Vec<Action> {
@@ -576,8 +592,14 @@ impl App {
             };
         }
         if self.expanded {
+            let quit_two = matches!((held, key), (Some(p), Key::Char(c)) if self.keys.get(Bind::Two(p, c)) == Some(Cmd::Quit));
             return match key {
-                Key::Char('q') | Key::Ctrl('c') => vec![Action::Quit],
+                Key::Ctrl('c') => vec![Action::Quit],
+                _ if quit_two || self.keys.key(key) == Some(Cmd::Quit) => vec![Action::Quit],
+                Key::Char(c) if self.keys.leads_to(c, Cmd::Quit) => {
+                    self.prefix = Some(c);
+                    vec![]
+                }
                 Key::WheelUp(..) | Key::WheelDown(..) | Key::WheelLeft(..) | Key::WheelRight(..) => vec![],
                 _ => {
                     self.expanded = false;
@@ -633,12 +655,24 @@ impl App {
                 return vec![];
             }
             let t = self.help_top;
-            self.help_top = match (key, scroll_step(key)) {
+            let look = self.look(key, held);
+            let cmd = if let Look::Cmd(c) = look { Some(c) } else { None };
+            let wheel = match key {
+                Key::WheelDown(..) => Some((Step::Wheel, true)),
+                Key::WheelUp(..) => Some((Step::Wheel, false)),
+                _ => cmd.and_then(step),
+            };
+            self.help_top = match (key, wheel) {
                 (_, Some((step, true))) => t + self.rows(step),
                 (_, Some((step, false))) => t.saturating_sub(self.rows(step)),
-                (Key::Char('q') | Key::Ctrl('c'), _) => return vec![Action::Quit],
+                (Key::Ctrl('c'), _) => return vec![Action::Quit],
+                _ if cmd == Some(Cmd::Quit) => return vec![Action::Quit],
                 (Key::Ctrl('z'), _) => return vec![Action::Suspend],
-                (Key::Char('?') | Key::Esc, _) => {
+                (Key::Esc, _) => {
+                    self.help = false;
+                    0
+                }
+                _ if cmd == Some(Cmd::Help) => {
                     self.help = false;
                     0
                 }
@@ -653,93 +687,118 @@ impl App {
                 Key::Char('k') | Key::Up => self.theme_step(false),
                 Key::Char(' ') => self.theme_preview(),
                 Key::Enter => vec![Action::PickTheme],
-                Key::Esc | Key::Char('T') => vec![Action::CloseThemes],
-                Key::Char('t') if !self.entries.is_empty() => {
-                    self.toc_visible = false;
-                    self.page_key(key, held)
-                }
-                _ => self.page_key(key, held),
+                Key::Esc => vec![Action::CloseThemes],
+                _ => match self.look(key, held) {
+                    Look::Cmd(Cmd::ThemePicker) => vec![Action::CloseThemes],
+                    Look::Cmd(Cmd::ToggleToc) if !self.entries.is_empty() => {
+                        self.toc_visible = false;
+                        let mut a = vec![Action::DropThemes];
+                        a.extend(self.run(Cmd::ToggleToc));
+                        a
+                    }
+                    Look::Cmd(Cmd::FilePicker) => vec![Action::DropThemes, Action::Browse],
+                    look => self.page_key(key, look),
+                },
             };
         }
-        self.page_key(key, held)
+        let look = self.look(key, held);
+        self.page_key(key, look)
     }
 
-    fn page_key(&mut self, key: Key, held: Option<char>) -> Vec<Action> {
-        if let Key::Char(c @ (']' | '[' | 'g')) = key {
-            if held == Some(c) {
-                if c == 'g' {
-                    return self.scroll_to(0);
-                }
-                if !self.entries.is_empty() {
-                    return self.cycle_root(c == ']');
-                }
-            }
+    fn look(&mut self, key: Key, held: Option<char>) -> Look {
+        let look = self.keys.look(held, key);
+        if let Look::Wait(c) = look {
             self.prefix = Some(c);
-            return vec![];
         }
-        match scroll_step(key) {
-            Some((step, true)) => return self.down(self.rows(step)),
-            Some((step, false)) => return self.up(self.rows(step)),
-            None => {}
+        look
+    }
+
+    fn page_key(&mut self, key: Key, look: Look) -> Vec<Action> {
+        match look {
+            Look::Wait(_) => vec![],
+            Look::Cmd(cmd) => self.run(cmd),
+            Look::None => self.fixed_key(key),
         }
-        match key {
-            Key::Home => self.scroll_to(0),
-            Key::Char('G') | Key::End => self.scroll_to(u32::MAX),
-            Key::Char('h') | Key::Left => vec![Action::ScrollView(-CODE_KEY)],
-            Key::Char('l') | Key::Right => vec![Action::ScrollView(CODE_KEY)],
-            Key::Char('?') => {
+    }
+
+    fn run(&mut self, cmd: Cmd) -> Vec<Action> {
+        if let Some((step, down)) = step(cmd) {
+            let n = self.rows(step);
+            return if down { self.down(n) } else { self.up(n) };
+        }
+        let has_toc = !self.entries.is_empty();
+        match cmd {
+            Cmd::Top => self.scroll_to(0),
+            Cmd::Bottom => self.scroll_to(u32::MAX),
+            Cmd::ScrollLeft => vec![Action::ScrollView(-CODE_KEY)],
+            Cmd::ScrollRight => vec![Action::ScrollView(CODE_KEY)],
+            Cmd::Help => {
                 self.help = true;
                 vec![Action::Help]
             }
-            Key::Backspace | Key::Ctrl('o') => self.go_back(),
-            Key::WheelLeft(..) | Key::WheelRight(..) => self.side(key),
-            Key::Char('/') | Key::Ctrl('f') => {
+            Cmd::Back => self.go_back(),
+            Cmd::Find => {
                 self.prompt = Some(String::new());
                 self.numkey = None;
                 self.reverse = false;
                 vec![Action::Status]
             }
-            Key::Char('n') => self.next(),
-            Key::Char('N') => self.prev(),
+            Cmd::NextMatch => self.next(),
+            Cmd::PrevMatch => self.prev(),
+            Cmd::Quit => vec![Action::Quit],
+            Cmd::Edit => vec![Action::Editor],
+            Cmd::LinkLabels => vec![Action::StartLabels],
+            Cmd::CopySource => vec![Action::Copy],
+            Cmd::FilePicker => vec![Action::Browse],
+            Cmd::ThemePicker => vec![Action::OpenThemes],
+            Cmd::ToggleToc if !has_toc => vec![Action::Notice("This file has no headings".into())],
+            Cmd::ToggleToc => {
+                self.toc_visible = !self.toc_visible;
+                self.toc_offset = 0;
+                self.follow_toc();
+                vec![Action::ToggleToc]
+            }
+            Cmd::ToggleWrap => {
+                self.wrap = !self.wrap;
+                let note = if self.wrap { "Long code lines now wrap".into() } else { format!("Long code lines now scroll sideways: {}", self.sideways()) };
+                vec![Action::ToggleWrap, Action::Notice(note)]
+            }
+            Cmd::ToggleGutter => {
+                self.gutter = !self.gutter;
+                let note = if self.gutter { "Line numbers shown" } else { "Line numbers hidden" };
+                vec![Action::ToggleGutter, Action::Notice(note.into())]
+            }
+            Cmd::NextSection if has_toc => self.cycle_root(true),
+            Cmd::PrevSection if has_toc => self.cycle_root(false),
+            Cmd::TocDown if self.toc_visible && has_toc => self.toc_scroll(true),
+            Cmd::TocUp if self.toc_visible && has_toc => self.toc_scroll(false),
+            _ => vec![],
+        }
+    }
+
+    fn sideways(&self) -> String {
+        let keys: Vec<String> = [Cmd::ScrollLeft, Cmd::ScrollRight].into_iter().filter_map(|c| self.keys.hint(c)).map(Bind::name).collect();
+        if keys.is_empty() { "Shift+wheel".into() } else { format!("{} or Shift+wheel", keys.join(" ")) }
+    }
+
+    fn fixed_key(&mut self, key: Key) -> Vec<Action> {
+        match key {
+            Key::WheelDown(..) => self.down(WHEEL),
+            Key::WheelUp(..) => self.up(WHEEL),
+            Key::WheelLeft(..) | Key::WheelRight(..) => self.side(key),
             Key::Enter if self.search_active() => self.next(),
             Key::Esc if self.search_active() => self.clear_search(),
             Key::Esc if self.toc_visible => {
                 self.toc_visible = false;
                 vec![Action::ToggleToc]
             }
-            Key::Char('q') | Key::Ctrl('c') => vec![Action::Quit],
-            Key::Char('e') => vec![Action::Editor],
-            Key::Char('f') => vec![Action::StartLabels],
-            Key::Char('c') => vec![Action::Copy],
+            Key::Ctrl('c') => vec![Action::Quit],
             Key::Ctrl('z') => vec![Action::Suspend],
-            Key::Ctrl('p') => vec![Action::Browse],
-            Key::Char('T') => vec![Action::OpenThemes],
-            Key::Char('t') if self.entries.is_empty() => vec![Action::Notice("This file has no headings".into())],
-            Key::Char('t') => {
-                self.toc_visible = !self.toc_visible;
-                self.toc_offset = 0;
-                self.follow_toc();
-                vec![Action::ToggleToc]
-            }
-            Key::Char('w') => {
-                self.wrap = !self.wrap;
-                let note = if self.wrap { "Long code lines now wrap" } else { "Long code lines now scroll sideways: h l or Shift+wheel" };
-                vec![Action::ToggleWrap, Action::Notice(note.into())]
-            }
-            Key::Char('L') => {
-                self.gutter = !self.gutter;
-                let note = if self.gutter { "Line numbers shown" } else { "Line numbers hidden" };
-                vec![Action::ToggleGutter, Action::Notice(note.into())]
-            }
             Key::Char('0') => {
                 self.reverse = !self.reverse;
                 vec![]
             }
             Key::Char(c @ '1'..='9') => self.digit(c),
-            Key::Char('J') if !self.entries.is_empty() => self.cycle_root(true),
-            Key::Char('K') if !self.entries.is_empty() => self.cycle_root(false),
-            Key::Char('D') if self.toc_visible && !self.entries.is_empty() => self.toc_scroll(true),
-            Key::Char('U') if self.toc_visible && !self.entries.is_empty() => self.toc_scroll(false),
             _ => vec![],
         }
     }
@@ -986,32 +1045,42 @@ impl App {
         s
     }
 
+    fn hint(&self, cmd: Cmd, what: &'static str) -> Option<Hint> {
+        self.keys.hint(cmd).map(|b| (b.name(), what, b))
+    }
+
+    fn quit_hint(&self) -> Hint {
+        self.hint(Cmd::Quit, "quit").unwrap_or_else(|| ("Ctrl-c".into(), "quit", Bind::One(Key::Ctrl('c'))))
+    }
+
+    fn pair(&self, a: Cmd, b: Cmd, what: &'static str) -> Option<Hint> {
+        let (x, y) = (self.keys.hint(a)?, self.keys.hint(b)?);
+        Some((format!("{}/{}", x.name(), y.name()), what, x))
+    }
+
     pub fn hints(&self) -> Vec<Hint> {
-        const HELP: Hint = ("?", "help", Key::Char('?'));
+        let esc = |what| ("Esc".to_string(), what, Bind::One(Key::Esc));
         if self.expanded {
-            return vec![QUIT, ("Esc", "back to the page", Key::Esc)];
+            return vec![self.quit_hint(), esc("back to the page")];
         }
         if self.prompt.is_some() {
-            return vec![("Enter", "find", Key::Enter), ("Esc", "cancel", Key::Esc)];
+            return vec![("Enter".into(), "find", Bind::One(Key::Enter)), esc("cancel")];
         }
         if self.help {
-            return vec![QUIT, ("?", "back to the page", Key::Char('?')), ("j/k", "scroll", Key::Char(' '))];
+            let scroll = self.pair(Cmd::LineDown, Cmd::LineUp, "scroll").map(|(l, w, down)| (l, w, self.keys.hint(Cmd::ScreenDown).unwrap_or(down)));
+            return [Some(self.quit_hint()), self.hint(Cmd::Help, "back to the page"), scroll].into_iter().flatten().collect();
         }
         if self.themes.is_some() {
-            return vec![("Space", "preview", Key::Char(' ')), ("Enter", "save", Key::Enter), ("Esc", "cancel", Key::Esc)];
+            return vec![("Space".into(), "preview", Bind::One(Key::Char(' '))), ("Enter".into(), "save", Bind::One(Key::Enter)), esc("cancel")];
         }
         if !self.query.is_empty() && self.matches.is_empty() {
-            return vec![QUIT, ("/", "find again", Key::Char('/')), ("Esc", "clear", Key::Esc)];
+            return [Some(self.quit_hint()), self.hint(Cmd::Find, "find again"), Some(esc("clear"))].into_iter().flatten().collect();
         }
         if self.search_active() {
-            return vec![QUIT, ("n/N", "next/prev", Key::Char('n')), ("Esc", "clear", Key::Esc), HELP];
+            return [Some(self.quit_hint()), self.pair(Cmd::NextMatch, Cmd::PrevMatch, "next/prev"), Some(esc("clear")), self.hint(Cmd::Help, "help")].into_iter().flatten().collect();
         }
-        let mut h = vec![HELP, ("/", "find", Key::Char('/'))];
-        if !self.entries.is_empty() {
-            h.push(("t", "toc", Key::Char('t')));
-        }
-        h.push(("e", "edit", Key::Char('e')));
-        h
+        let toc = if self.entries.is_empty() { None } else { self.hint(Cmd::ToggleToc, "toc") };
+        [self.hint(Cmd::Help, "help"), self.hint(Cmd::Find, "find"), toc, self.hint(Cmd::Edit, "edit")].into_iter().flatten().collect()
     }
 }
 
@@ -1024,16 +1093,23 @@ enum Step {
 }
 
 /// The scroll keys, for the page and the help screen alike: the step, and whether it goes down.
-fn scroll_step(key: Key) -> Option<(Step, bool)> {
-    Some(match key {
-        Key::Char('j') | Key::Down | Key::Ctrl('e') => (Step::Row, true),
-        Key::Char('k') | Key::Up | Key::Ctrl('y') => (Step::Row, false),
-        Key::WheelDown(..) => (Step::Wheel, true),
-        Key::WheelUp(..) => (Step::Wheel, false),
-        Key::Char('d') | Key::Ctrl('d') => (Step::Half, true),
-        Key::Char('u') | Key::Ctrl('u') => (Step::Half, false),
-        Key::Char(' ') | Key::PageDown => (Step::Page, true),
-        Key::PageUp | Key::Ctrl('b') => (Step::Page, false),
+fn glide(mut a: Vec<Action>) -> Vec<Action> {
+    for x in &mut a {
+        if *x == Action::Scroll {
+            *x = Action::Glide;
+        }
+    }
+    a
+}
+
+fn step(cmd: Cmd) -> Option<(Step, bool)> {
+    Some(match cmd {
+        Cmd::LineDown => (Step::Row, true),
+        Cmd::LineUp => (Step::Row, false),
+        Cmd::HalfDown => (Step::Half, true),
+        Cmd::HalfUp => (Step::Half, false),
+        Cmd::ScreenDown => (Step::Page, true),
+        Cmd::ScreenUp => (Step::Page, false),
         _ => return None,
     })
 }
@@ -1137,6 +1213,135 @@ mod tests {
             assert_eq!(a.handle(k), vec![], "{k:?}");
             assert_eq!(a.scroll, 40, "{k:?}");
         }
+    }
+
+    fn remapped(toml: &[(&str, &[&str])]) -> App {
+        let table = toml.iter().map(|(k, v)| ((*k).to_string(), v.iter().map(|s| (*s).to_string()).collect())).collect();
+        let mut a = app(100, 20);
+        a.keys = Keymap::build(&table, &mut vec![], &mut vec![]);
+        a
+    }
+
+    #[test]
+    fn a_remapped_b_scrolls_up_a_screen() {
+        let mut a = remapped(&[("screen_up", &["PgUp", "b"])]);
+        a.scroll = 40;
+        a.handle(Key::Char('b'));
+        assert_eq!(a.scroll, 22);
+        a.handle(Key::Ctrl('b'));
+        assert_eq!(a.scroll, 22);
+    }
+
+    #[test]
+    fn a_moved_sequence_runs_and_the_old_one_does_not() {
+        let mut a = remapped(&[("top", &["zz"])]);
+        a.scroll = 40;
+        assert_eq!(keys(&mut a, &[Key::Char('g'), Key::Char('g')]), vec![]);
+        assert_eq!(a.scroll, 40);
+        a.handle(Key::Char('z'));
+        a.handle(Key::Char('z'));
+        assert_eq!(a.scroll, 0);
+    }
+
+    #[test]
+    fn link_labels_and_the_prompt_ignore_bound_letters() {
+        let mut a = remapped(&[("quit", &["x"])]);
+        a.labels = Some(Labels::default());
+        assert_ne!(a.handle(Key::Char('x')), vec![Action::Quit]);
+        a.prompt = Some(String::new());
+        assert_eq!(a.handle(Key::Char('x')), vec![Action::Status]);
+        assert_eq!(a.prompt.as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn help_scrolls_and_closes_with_the_mapped_keys() {
+        let mut a = remapped(&[("line_down", &["n"]), ("help", &["H"])]);
+        a.help = true;
+        a.help_top = 0;
+        a.handle(Key::Char('n'));
+        assert_eq!(a.help_top, 1);
+        a.handle(Key::Char('?'));
+        assert!(a.help);
+        a.handle(Key::Char('H'));
+        assert!(!a.help);
+    }
+
+    #[test]
+    fn sequences_work_in_help_the_theme_list_and_the_expanded_view() {
+        let zz = [Key::Char('z'), Key::Char('z')];
+        let mut a = remapped(&[("line_down", &["jj"]), ("help", &["zz"])]);
+        a.help = true;
+        a.help_top = 0;
+        keys(&mut a, &[Key::Char('j'), Key::Char('j')]);
+        assert_eq!(a.help_top, 1);
+        keys(&mut a, &zz);
+        assert!(!a.help);
+        let mut a = remapped(&[("theme_picker", &["zz"])]);
+        a.themes = Some(super::super::themes::List::new(vec!["github-dark".into()], 0, 10));
+        assert_eq!(keys(&mut a, &zz), vec![Action::CloseThemes]);
+        let mut a = remapped(&[("quit", &["zz"])]);
+        a.expanded = true;
+        assert_eq!(keys(&mut a, &zz), vec![Action::Quit]);
+    }
+
+    #[test]
+    fn the_help_scroll_hint_sends_a_bound_key() {
+        let mut a = remapped(&[("screen_down", &[])]);
+        a.help = true;
+        assert_eq!(a.hints()[2], ("j/k".into(), "scroll", Bind::One(Key::Char('j'))));
+        let mut a = remapped(&[("find", &["ss"])]);
+        assert_eq!(a.handle(Key::Char('n')), vec![Action::Notice("No query yet. Press ss to find".into())]);
+    }
+
+    #[test]
+    fn sequence_commands_leave_the_theme_list_and_bound_letters_do_not() {
+        let list = || Some(super::super::themes::List::new(vec!["github-dark".into()], 0, 10));
+        let mut a = remapped(&[("file_picker", &["pp"])]);
+        a.themes = list();
+        assert_eq!(keys(&mut a, &[Key::Char('p'), Key::Char('p')]), vec![Action::DropThemes, Action::Browse]);
+        let mut a = remapped(&[("file_picker", &["j"])]);
+        a.themes = list();
+        assert!(!a.handle(Key::Char('j')).contains(&Action::DropThemes));
+    }
+
+    #[test]
+    fn a_sequence_hint_presses_both_keys_and_a_sequence_row_step_is_instant() {
+        let mut a = remapped(&[("find", &["ss"]), ("line_down", &["zz"])]);
+        let find = a.hints().into_iter().find(|h| h.1 == "find").unwrap();
+        assert_eq!(find.0, "ss");
+        assert_eq!(a.press(find.2), vec![Action::Status]);
+        assert!(a.prompt.is_some());
+        let mut a = remapped(&[("line_down", &["zz"])]);
+        a.handle(Key::Char('z'));
+        assert_eq!(a.handle(Key::Char('z')), vec![Action::Scroll]);
+    }
+
+    #[test]
+    fn the_expanded_view_closes_on_g_at_once() {
+        let mut a = app(100, 20);
+        a.expanded = true;
+        assert_eq!(a.handle(Key::Char('g')), vec![Action::Collapse]);
+    }
+
+    #[test]
+    fn an_unbound_quit_names_ctrl_c_in_hints_and_quits_follows_the_map() {
+        let mut a = remapped(&[("quit", &[])]);
+        a.help = true;
+        assert_eq!(a.hints()[0], ("Ctrl-c".into(), "quit", Bind::One(Key::Ctrl('c'))));
+        assert!(!a.quits(Key::Char('q')) && a.quits(Key::Ctrl('c')));
+        assert_eq!(a.handle(Key::Char('q')), vec![]);
+        let a = remapped(&[("quit", &["x"])]);
+        assert!(a.quits(Key::Char('x')) && !a.quits(Key::Char('q')));
+    }
+
+    #[test]
+    fn hints_and_notices_name_the_mapped_keys() {
+        let mut a = remapped(&[("find", &["s"]), ("help", &["H"]), ("scroll_left", &[]), ("scroll_right", &[])]);
+        let labels: Vec<String> = a.hints().into_iter().map(|h| h.0).collect();
+        assert_eq!(labels, ["H", "s", "e"]);
+        assert_eq!(a.handle(Key::Char('n')), vec![Action::Notice("No query yet. Press s to find".into())]);
+        a.handle(Key::Char('w'));
+        assert_eq!(a.handle(Key::Char('w'))[1], Action::Notice("Long code lines now scroll sideways: Shift+wheel".into()));
     }
 
     #[test]
@@ -1788,7 +1993,7 @@ mod tests {
         assert_eq!(a.handle(Key::Ctrl('p')), vec![Action::DropThemes, Action::Browse]);
         assert_eq!(a.handle(Key::Char('q')), vec![Action::Quit]);
         a.help = true;
-        assert_eq!(a.hints()[0], QUIT);
+        assert_eq!(a.hints()[0], ("q".into(), "quit", Bind::One(Key::Char('q'))));
         a.help = false;
         a.set_headings(&[h(1, "One", 0), h(2, "Two", 5)]);
         assert_eq!(keys(&mut a, &[Key::Char('['), Key::Char(' '), Key::Char('[')]), vec![Action::Status]);
@@ -1801,7 +2006,7 @@ mod tests {
         assert_eq!(a.handle(Key::Ctrl('t')), vec![Action::DropThemes, Action::ToggleToc]);
         assert!(a.toc_visible, "Ctrl-t from the theme list hid the contents it was covering");
         a.themes = Some(super::super::themes::List::new(two(), 1, 10));
-        assert_eq!(a.hints().iter().map(|h| h.2).collect::<Vec<_>>(), vec![Key::Char(' '), Key::Enter, Key::Esc]);
+        assert_eq!(a.hints().iter().flat_map(|h| h.2.keys()).collect::<Vec<_>>(), vec![Key::Char(' '), Key::Enter, Key::Esc]);
         assert_eq!(a.handle(Key::Enter), vec![Action::PickTheme]);
         assert_eq!(a.handle(Key::Char('T')), vec![Action::CloseThemes]);
         assert_eq!(a.handle(Key::Esc), vec![Action::CloseThemes]);
@@ -2111,7 +2316,7 @@ mod tests {
     #[test]
     fn h01_hints_follow_context() {
         let mut a = app(100, 20);
-        let keys_of = |a: &App| a.hints().iter().map(|h| h.0).collect::<Vec<_>>();
+        let keys_of = |a: &App| a.hints().into_iter().map(|h| h.0).collect::<Vec<_>>();
         assert_eq!(keys_of(&a), ["?", "/", "e"]);
         a.set_headings(&[h(1, "A", 0)]);
         assert_eq!(keys_of(&a), ["?", "/", "t", "e"]);
@@ -2294,7 +2499,9 @@ mod tests {
     #[test]
     fn every_key_the_help_screen_lists_does_something() {
         let mut unbound = vec![];
-        for name in super::super::keys::SECTIONS.iter().flat_map(|s| s.rows).flat_map(|r| r.keys.iter().copied()) {
+        let map = Keymap::default();
+        for name in super::super::keys::SECTIONS.iter().flat_map(|s| s.rows).flat_map(|r| map.row_keys(r)) {
+            let name = name.as_str();
             if name == "1-9" {
                 for c in '1'..='9' {
                     let mut a = help_app();

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
@@ -5,6 +6,7 @@ use serde::Deserialize;
 
 pub use crate::render::doc::Callouts;
 use crate::theme::{self, Theme};
+use crate::viewer::keys::Keymap;
 
 #[derive(Deserialize, Debug, PartialEq)]
 #[serde(default)]
@@ -26,6 +28,10 @@ pub struct Config {
     pub open_command: Vec<String>,
     pub window_title: String,
     pub file_list: FileList,
+    #[serde(rename = "keys")]
+    keys_table: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub keys: Keymap,
     #[serde(skip)]
     pub themes: Themes,
     /// Keys this version doesn't know, as dotted paths, ignored.
@@ -34,6 +40,8 @@ pub struct Config {
     /// Values this version doesn't know, as `key = "value"`, replaced by the default.
     #[serde(skip)]
     pub unknown_values: Vec<String>,
+    #[serde(skip)]
+    pub key_notes: Vec<String>,
 }
 
 impl Default for Config {
@@ -51,9 +59,12 @@ impl Default for Config {
             file_list: FileList::default(),
             open_command: default_open_command(),
             window_title: "{file}".into(),
+            keys_table: BTreeMap::new(),
+            keys: Keymap::default(),
             themes,
             unknown: vec![],
             unknown_values: vec![],
+            key_notes: vec![],
         }
     }
 }
@@ -86,10 +97,9 @@ impl Config {
             [one] => Some(format!("Unknown config value {one}, using the default")),
             many => Some(format!("Unknown config values {}, using the defaults", many.join(", "))),
         };
-        match (keys, values) {
-            (Some(k), Some(v)) => Some(format!("{k}. {v}")),
-            (k, v) => k.or(v),
-        }
+        let notes = (!self.key_notes.is_empty()).then(|| self.key_notes.join(". "));
+        let all: Vec<String> = [keys, values, notes].into_iter().flatten().collect();
+        (!all.is_empty()).then(|| all.join(". "))
     }
 }
 
@@ -459,6 +469,7 @@ pub fn parse(text: &str, dir: &Path) -> Result<Config, String> {
     })?;
     config.unknown = unknown;
     config.unknown_values = UNKNOWN_VALUES.take();
+    config.keys = Keymap::build(&config.keys_table, &mut config.unknown, &mut config.key_notes);
     config.themes = config.theme.load(dir).map_err(|e| {
         let at = text.lines().take_while(|l| !l.trim_start().starts_with('[')).position(|l| l.split('=').next().is_some_and(|k| k.trim() == "theme"));
         at.map_or_else(|| format!("theme: {e}"), |i| format!("line {}: theme: {e}", i + 1))
@@ -735,6 +746,19 @@ mod tests {
         assert_eq!(c.unknown, ["background", "colours", "mermaid", "prewarm", "smooth_scroll"]);
         let e = parse("future_key = 1\ncallouts = 5\n").unwrap_err();
         assert!(e.starts_with("line 2: callouts: "), "{e}");
+    }
+
+    #[test]
+    fn a_keys_table_remaps_and_reports_what_it_ignores() {
+        use crate::term::Key;
+        use crate::viewer::keys::Cmd;
+        let c = parse("[keys]\nscreen_up = [\"PgUp\", \"b\"]\nnope = [\"x\"]\nback = [\"Foo\", \"H\"]\n").unwrap();
+        assert_eq!(c.keys.key(Key::Char('b')), Some(Cmd::ScreenUp));
+        assert_eq!(c.keys.key(Key::Ctrl('b')), None);
+        assert_eq!(c.keys.key(Key::Char('H')), Some(Cmd::Back));
+        assert_eq!(c.unknown_notice().unwrap(), "Unknown config key keys.nope, ignored. keys.back can't use \"Foo\", ignored");
+        let e = parse("[keys]\nback = \"b\"\n").unwrap_err();
+        assert!(e.starts_with("line 2: "), "{e}");
     }
 
     #[test]

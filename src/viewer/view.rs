@@ -9,6 +9,7 @@ use super::app::{self, Action, App, Heading, OnClick};
 use super::cache::{Batch, Cache, Pixels, View};
 use super::chrome::{self, Chrome};
 use super::clipboard;
+use super::keys::Cmd;
 use super::link::{self, Link};
 use super::loading::Loader;
 use super::picker::{self, Area, Pick, Picker};
@@ -342,7 +343,7 @@ pub fn run(file: PathBuf, stdin: bool) -> i32 {
 
 /// Whether input typed during the first render asks to quit, in either key encoding.
 fn quits(input: &[u8]) -> bool {
-    term::parse_keys(&mut input.to_vec(), false).iter().any(|k| matches!(k, Key::Ctrl('c') | Key::Char('q')))
+    config::get().keys.quits_in(&term::parse_keys(&mut input.to_vec(), false))
 }
 
 /// Starts with the list of Markdown files under `root` instead of a file.
@@ -499,7 +500,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         last_event: Instant::now(),
         src: String::new(),
         stamp: Vec::new(),
-        app: App::with_gutter(config::get().line_numbers),
+        app: App::with_gutter(config::get().line_numbers).with_keys(config::get().keys.clone()),
         layout: Layout::default(),
         matches: vec![],
         drag: None,
@@ -1147,14 +1148,19 @@ impl Viewer {
                 if region == Region::Status {
                     let on_click = self.app.notice.as_ref().map(|n| n.click);
                     let back = on_click == Some(OnClick::GoBack);
-                    let Some(key) = self.chrome().hint_at(col).or(back.then_some(Key::Backspace)) else {
+                    let hint = self.chrome().hint_at(col);
+                    if hint.is_none() && back && self.app.prompt.is_none() {
+                        let actions = self.app.back();
+                        return self.act_all(actions);
+                    }
+                    let Some(bind) = hint else {
                         if self.app.clear_notice() {
                             self.notice_until = None;
                             self.draw_chrome();
                         }
                         return false;
                     };
-                    if key == app::QUIT.2 {
+                    if self.app.quits_bind(bind) {
                         let armed = on_click == Some(OnClick::Quit);
                         match self.quit_armed.filter(|_| armed).map(|t| t.elapsed()) {
                             Some(e) if e < CLICK_AGAIN => return false,
@@ -1169,7 +1175,7 @@ impl Viewer {
                     if on_click == Some(OnClick::Quit) {
                         self.app.clear_notice();
                     }
-                    let actions = self.app.handle(key);
+                    let actions = self.app.press(bind);
                     return self.act_all(actions);
                 }
                 if self.app.themes.is_some() && region == Region::Sidebar {
@@ -1433,7 +1439,8 @@ impl Viewer {
         let moved = self.app.scroll != from;
         let show = self.act_all(actions);
         if moved {
-            self.notify_with("Backspace or a click here goes back", OnClick::GoBack, NOTICE);
+            let how = self.app.keys.hint(Cmd::Back).map_or_else(|| "A click here goes back".into(), |b| format!("{} or a click here goes back", b.name()));
+            self.notify_with(&how, OnClick::GoBack, NOTICE);
         }
         show
     }
@@ -1862,8 +1869,8 @@ impl Viewer {
             let mut out = frees;
             self.cache.free_all(&mut out);
             self.draw_links(&mut out, false);
-            self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows));
-            chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette);
+            self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows, &self.app.keys));
+            chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette, &self.app.keys);
             self.needs_clear = true;
             self.chrome().draw(&mut out);
             if self.probe.sync {

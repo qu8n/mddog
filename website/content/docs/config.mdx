@@ -29,6 +29,8 @@ size = "50%"
 narrow_columns = 120
 narrow_position = "bottom"
 show_by_default = true
+
+[keys] # see Key bindings below
 ```
 
 In your own config, you only need to set the keys you want to change. mddog reads the config only at startup, so restart mddog after you change the config.
@@ -202,6 +204,57 @@ size = 15
 ```
 
 The file list always keeps at least 40 columns beside the preview, or 10 rows above or below it. A preview that would get fewer than 30 columns, or 8 rows, is hidden.
+
+## Key bindings
+
+The `[keys]` table changes which keys run the viewer's commands. For example, to scroll up a screen with `b`, as `less` does:
+
+```toml title="~/.config/mddog/config.toml"
+[keys]
+screen_up = ["PgUp", "Ctrl-b", "b"]
+```
+
+How it works:
+
+- The list replaces the command's own keys. Commands you leave out keep their defaults
+- A key you give one command is prioritized over any other command that had it
+- A key listed under multiple commands will not run
+- To turn a command off, give it an empty list. For example, `edit = []` makes `e` do nothing
+- `Ctrl-c` and `Ctrl-z` can't be remapped
+- `Enter`, `Esc`, the digits, the mouse, the find prompt, the link labels, the theme list and the [file list](/docs/file-list) keep their own keys
+
+When writing custom keys, note that letters are case-sensitive, so `b` and `B` are different keys. The following keys can be in any case: `Ctrl-b`, `PgUp`, `PgDn`, `Space`, `Backspace`, `Home`, `End`, `Up`, `Down`, `Left` and `Right`. Two characters, such as `gg`, are a key pressed twice or two keys pressed in turn.
+
+| Command | Default keys |
+|---|---|
+| `line_down` | `Down`, `j`, `Ctrl-e` |
+| `line_up` | `Up`, `k`, `Ctrl-y` |
+| `half_down` | `d`, `Ctrl-d` |
+| `half_up` | `u`, `Ctrl-u` |
+| `screen_down` | `Space`, `PgDn` |
+| `screen_up` | `PgUp`, `Ctrl-b` |
+| `top` | `gg`, `Home` |
+| `bottom` | `G`, `End` |
+| `scroll_left` | `Left`, `h` |
+| `scroll_right` | `Right`, `l` |
+| `back` | `Backspace`, `Ctrl-o` |
+| `find` | `/`, `Ctrl-f` |
+| `next_match` | `n` |
+| `prev_match` | `N` |
+| `toggle_toc` | `t`, `Ctrl-t` |
+| `next_section` | `J`, `]]` |
+| `prev_section` | `K`, `[[` |
+| `toc_down` | `D` |
+| `toc_up` | `U` |
+| `file_picker` | `Ctrl-p` |
+| `edit` | `e` |
+| `copy_source` | `c` |
+| `link_labels` | `f` |
+| `toggle_wrap` | `w` |
+| `toggle_gutter` | `L` |
+| `theme_picker` | `T` |
+| `help` | `?` |
+| `quit` | `q` |
 
 ## Font smoothing
 

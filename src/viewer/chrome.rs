@@ -1,7 +1,7 @@
 use super::app::{self, App, Hint};
-use super::keys;
+use super::keys::{self, Bind, Cmd, Keymap};
 use super::themes;
-use crate::term::{self, Key};
+use crate::term;
 use crate::theme::{Palette, bg, fg};
 
 const NOTICE_ROOM: usize = 30;
@@ -32,12 +32,12 @@ impl Chrome<'_> {
         }
     }
 
-    pub fn hint_at(&self, col: u16) -> Option<Key> {
+    pub fn hint_at(&self, col: u16) -> Option<Bind> {
         let x = usize::from(col.saturating_sub(1));
         self.bottom().2.into_iter().find(|&(a, b, _)| x >= a && x < b).map(|(.., k)| k)
     }
 
-    fn bottom(&self) -> (String, usize, Vec<(usize, usize, Key)>) {
+    fn bottom(&self) -> (String, usize, Vec<(usize, usize, Bind)>) {
         let cols = usize::from(self.cols);
         let left = term::printable(&self.app.status(self.name));
         let base = term::width(&term::printable(&self.app.status_base(self.name))).max(NOTICE_ROOM.min(cols / 3));
@@ -70,7 +70,7 @@ impl Chrome<'_> {
         let mut spans = Vec::new();
         let mut at = lw + fill;
         for (k, l, key) in hints {
-            let w = term::width(k) + term::width(l) + 3;
+            let w = term::width(&k) + term::width(l) + 3;
             spans.push((at, at + w - 2, key));
             at += w;
             line.push_str(&format!("{}{k}{} {l}  ", fg(self.palette.fg_bright), fg(self.palette.fg_muted)));
@@ -180,14 +180,31 @@ type Line = Vec<(usize, String, Ink)>;
 
 const HELP_GAP: usize = 4;
 
-pub fn help_max(cols: u16, rows: u16) -> u32 {
-    help_lines(usize::from(cols)).len().saturating_sub(view_rows(rows)) as u32
+pub fn help_max(cols: u16, rows: u16, map: &Keymap) -> u32 {
+    help_lines(usize::from(cols), map).len().saturating_sub(view_rows(rows)) as u32
 }
 
-pub fn help(out: &mut String, cols: u16, rows: u16, top: u32, p: &Palette) {
+fn key_name(map: &Keymap, cmd: Cmd) -> Option<String> {
+    map.hint(cmd).map(Bind::name)
+}
+
+fn more_keys(map: &Keymap, short: bool) -> String {
+    let lines: Vec<String> = [Cmd::LineDown, Cmd::LineUp].into_iter().filter_map(|c| key_name(map, c)).collect();
+    if short {
+        return lines.join(" ");
+    }
+    match key_name(map, Cmd::ScreenDown) {
+        Some(page) if lines.is_empty() => page,
+        Some(page) => format!("{} or {page}", lines.join(" ")),
+        None => lines.join(" "),
+    }
+}
+
+pub fn help(out: &mut String, cols: u16, rows: u16, top: u32, p: &Palette, map: &Keymap) {
     let cols = usize::from(cols);
     let rows = view_rows(rows);
-    let lines = help_lines(cols);
+    let lines = help_lines(cols, map);
+    let (long, short) = (more_keys(map, false), more_keys(map, true));
     let top = (top as usize).min(lines.len().saturating_sub(rows));
     let reset = p.reset();
     out.push_str(&format!("{reset}{}", crate::term::CLEAR));
@@ -196,7 +213,16 @@ pub fn help(out: &mut String, cols: u16, rows: u16, top: u32, p: &Palette) {
         let Some(line) = lines.get(i) else { break };
         let more = r + 1 == rows && i + 1 < lines.len();
         let left = lines.len() - i;
-        let more_line = [(lines[1].first().map_or(1, |s| s.0), if cols >= 36 { format!("↓ {left} more lines: j k or Space") } else { "↓ more: j k".into() }, Ink::Title)];
+        let more_line = [(
+            lines[1].first().map_or(1, |s| s.0),
+            match (cols >= 36, long.is_empty()) {
+                (true, false) => format!("↓ {left} more lines: {long}"),
+                (true, true) => format!("↓ {left} more lines"),
+                (false, _) if short.is_empty() => "↓ more".into(),
+                (false, _) => format!("↓ more: {short}"),
+            },
+            Ink::Title,
+        )];
         for (x, text, ink) in if more { &more_line[..] } else { &line[..] } {
             let style = match ink {
                 Ink::Title => format!("\x1b[1m{}", fg(p.fg_bright)),
@@ -252,9 +278,9 @@ struct Columns {
 type Cell = Vec<Line>;
 
 impl Columns {
-    fn fit(width: usize) -> Columns {
+    fn fit(width: usize, map: &Keymap) -> Columns {
         let inner = width.saturating_sub(3);
-        let widest = keys::SECTIONS.iter().flat_map(|s| s.rows).map(|r| term::width(&r.keys.join(" or "))).max().unwrap_or(1);
+        let widest = keys::SECTIONS.iter().flat_map(|s| s.rows).map(|r| term::width(&map.row_keys(r).join(" or "))).max().unwrap_or(1);
         let key = widest.min(inner / 3).max(1);
         Columns { key, action: inner.saturating_sub(key).max(1) }
     }
@@ -277,7 +303,7 @@ fn cell(lines: Vec<String>, ink: Ink) -> Cell {
     lines.into_iter().map(|l| vec![(0, l, ink)]).collect()
 }
 
-fn key_cell(keys: &[&str], width: usize) -> Cell {
+fn key_cell(keys: &[String], width: usize) -> Cell {
     let mut lines: Cell = vec![vec![]];
     let mut at = 0;
     for (i, k) in keys.iter().enumerate() {
@@ -311,18 +337,21 @@ fn key_cell(keys: &[&str], width: usize) -> Cell {
             if or > 0 {
                 l.push((x, "or".into(), Ink::Muted));
             }
-            l.push((x + or, k.to_string(), Ink::Key));
+            l.push((x + or, k.clone(), Ink::Key));
         }
         at = x + or + w;
     }
     lines
 }
 
-fn help_block(sec: &keys::Section, width: usize, cols: &Columns) -> Vec<Line> {
+fn help_block(sec: &keys::Section, width: usize, cols: &Columns, map: &Keymap) -> Vec<Line> {
     let name = term::width(sec.name);
     let mut lines: Vec<Line> = vec![vec![(0, sec.name.to_string(), Ink::Head), (name + 1, "─".repeat(width.saturating_sub(name + 1)), Ink::Rule)], vec![]];
     for row in sec.rows {
-        lines.extend(cols.row(key_cell(row.keys, cols.key), cell(wrap(row.what, cols.action), Ink::Text)));
+        let keys = map.row_keys(row);
+        if !keys.is_empty() {
+            lines.extend(cols.row(key_cell(&keys, cols.key), cell(wrap(row.what, cols.action), Ink::Text)));
+        }
     }
     lines
 }
@@ -331,16 +360,17 @@ fn shift(line: Line, by: usize) -> Line {
     line.into_iter().map(|(x, t, i)| (x + by, t, i)).collect()
 }
 
-fn help_lines(cols: usize) -> Vec<Line> {
+fn help_lines(cols: usize, map: &Keymap) -> Vec<Line> {
     let margin = if cols >= 60 { 3 } else { 1 };
     let usable = cols.saturating_sub(2 * margin);
     let two = cols >= 120;
     let width = if two { ((usable - HELP_GAP) / 2).min(80) } else { usable.min(80) };
     let x0 = (cols.saturating_sub(if two { 2 * width + HELP_GAP } else { width })) / 2;
-    let columns = Columns::fit(width);
-    let blocks: Vec<Vec<Line>> = keys::SECTIONS.iter().map(|s| help_block(s, width, &columns)).collect();
+    let columns = Columns::fit(width, map);
+    let blocks: Vec<Vec<Line>> = keys::SECTIONS.iter().map(|s| help_block(s, width, &columns, map)).collect();
     let mut lines: Vec<Line> = vec![vec![], vec![(x0, "Keys".into(), Ink::Title)]];
-    lines.extend(wrap("Press ? or Esc to go back to the page", cols.saturating_sub(x0 + 1)).into_iter().map(|l| vec![(x0, l, Ink::Muted)]));
+    let back = key_name(map, Cmd::Help).map_or_else(|| "Press Esc to go back to the page".into(), |k| format!("Press {k} or Esc to go back to the page"));
+    lines.extend(wrap(&back, cols.saturating_sub(x0 + 1)).into_iter().map(|l| vec![(x0, l, Ink::Muted)]));
     lines.push(vec![]);
     let stack = |bs: &[Vec<Line>]| -> Vec<Line> {
         let mut v = Vec::new();
@@ -370,6 +400,7 @@ fn help_lines(cols: usize) -> Vec<Line> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::term::Key;
     use crate::theme::{self, Rgb};
 
     fn dark() -> Palette {
@@ -388,7 +419,7 @@ mod tests {
         (app.entries, app.toc_visible, app.toc_list_height) = (entries, true, 4);
         let mut out = String::new();
         Chrome { app: &app, name: "a.md", cols: 80, rows: 8, img_col: 26, palette: light }.draw(&mut out);
-        help(&mut out, 80, 8, 0, &light);
+        help(&mut out, 80, 8, 0, &light, &Keymap::default());
         let grounds = [light.bg, light.bar_bg, light.selection_bg];
         let inks = [light.fg_muted, light.fg_bright, light.border, light.fg, light.link];
         let drawn = colors(&out);
@@ -398,7 +429,7 @@ mod tests {
     }
 
     fn keys(c: &Chrome) -> Vec<Key> {
-        let mut keys: Vec<Key> = (1..=c.cols).filter_map(|col| c.hint_at(col)).collect();
+        let mut keys: Vec<Key> = (1..=c.cols).filter_map(|col| c.hint_at(col)).flat_map(Bind::keys).collect();
         keys.dedup();
         keys
     }
@@ -520,11 +551,22 @@ mod tests {
     }
 
     #[test]
+    fn help_lists_the_mapped_keys_and_hides_rows_with_none() {
+        let table = [("screen_up".to_string(), vec!["b".to_string()]), ("edit".to_string(), vec![])].into_iter().collect();
+        let map = Keymap::build(&table, &mut vec![], &mut vec![]);
+        let text = |m: &Keymap| help_lines(80, m).iter().map(|l| l.iter().map(|(_, t, _)| t.as_str()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
+        let lines = text(&map);
+        assert!(lines.iter().any(|l| l.starts_with("b ") && l.ends_with("Up a screen")), "{lines:?}");
+        assert!(!lines.iter().any(|l| l.contains("Edit in $EDITOR")));
+        assert!(text(&Keymap::default()).iter().any(|l| l.contains("Edit in $EDITOR")));
+    }
+
+    #[test]
     fn help_fits_any_width_and_clamps_its_top() {
-        assert!(help_lines(40).len() > help_lines(120).len());
-        assert_eq!(help_max(80, 10) as usize, help_lines(80).len() - 9);
+        assert!(help_lines(40, &Keymap::default()).len() > help_lines(120, &Keymap::default()).len());
+        assert_eq!(help_max(80, 10, &Keymap::default()) as usize, help_lines(80, &Keymap::default()).len() - 9);
         for cols in [24, 30, 46, 80, 96, 140, 200] {
-            for line in help_lines(cols) {
+            for line in help_lines(cols, &Keymap::default()) {
                 let mut end = 0;
                 for (x, text, _) in &line {
                     assert!(*x >= end, "{cols} columns: {line:?} overlaps");
@@ -539,7 +581,7 @@ mod tests {
     fn help_colors_the_keys_and_marks_their_alternates() {
         let p = dark();
         let mut out = String::new();
-        help(&mut out, 120, 200, 0, &p);
+        help(&mut out, 120, 200, 0, &p, &Keymap::default());
         assert!(out.contains(&format!("{}Ctrl-p", fg(p.link))) && !out.contains(&format!("\x1b[1m{}Ctrl-p", fg(p.link))));
         assert!(out.contains(&format!("{}or{}", fg(p.fg_muted), p.reset())) && out.contains(&format!("{}Ctrl-e", fg(p.link))));
         assert!(out.contains(&format!("{}──", fg(p.border))) && !out.contains("┌") && !out.contains("│"));

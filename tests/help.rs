@@ -388,6 +388,31 @@ fn the_background_is_filled_after_the_editor() {
 }
 
 #[test]
+fn the_config_moves_keys_and_help_shows_them() {
+    let dir = scratch("keys");
+    std::fs::write(dir.join("mddog/config.toml"), "[keys]\nscreen_up = [\"PgUp\", \"b\"]\nquit = [\"x\"]\n").unwrap();
+    let file = dir.join("a.md");
+    std::fs::write(&file, "# One\n").unwrap();
+    let env = [("XDG_CONFIG_HOME", dir.to_str().unwrap())];
+    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &env);
+    wait_for(&out, 0, b"a=p,");
+    tty.write_all(b"q").unwrap();
+    let kept = exits_within(&mut child, Duration::from_millis(500)).is_none();
+    let from = out.lock().unwrap().len();
+    tty.write_all(b"?").unwrap();
+    let row = wait_for(&out, from, b"Up a screen");
+    let shown = out.lock().unwrap()[from..row].rsplitn(2, |&c| c == b'\n').next().map(<[u8]>::to_vec).unwrap_or_default();
+    let named = find(&shown, b"PgUp").is_some_and(|at| shown[at..].contains(&b'b')) && find(&shown, b"Ctrl-b").is_none();
+    tty.write_all(b"x").unwrap();
+    let quit = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(kept, "q quit after the config moved quit to x");
+    assert!(named, "help didn't name b for Up a screen: {}", String::from_utf8_lossy(&shown));
+    assert_eq!(quit, Some(true), "x didn't quit");
+}
+
+#[test]
 fn sigint_outside_the_editor_quits() {
     let Viewer { mut child, out, .. } = open(GFM, 80, &[]);
     wait_for(&out, 0, b"a=p,");
