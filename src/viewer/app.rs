@@ -520,7 +520,7 @@ impl App {
             Look::Cmd(c) => Some(c),
             _ => None,
         };
-        matches!(key, Key::WheelUp(..) | Key::WheelDown(..) | Key::Enter) || matches!(cmd, Some(Cmd::LineDown | Cmd::LineUp | Cmd::NextMatch | Cmd::PrevMatch))
+        matches!(key, Key::WheelUp(..) | Key::WheelDown(..) | Key::Enter) || matches!(cmd.and_then(step), Some((Step::Row, _))) || matches!(cmd, Some(Cmd::NextMatch | Cmd::PrevMatch))
     }
 
     fn rows(&self, step: Step) -> u32 {
@@ -592,11 +592,11 @@ impl App {
             };
         }
         if self.expanded {
-            let quit_two = matches!((held, key), (Some(p), Key::Char(c)) if self.keys.get(Bind::Two(p, c)) == Some(Cmd::Quit));
+            let quit_two = self.keys.two(held, key) == Some(Cmd::Quit);
             return match key {
                 Key::Ctrl('c') => vec![Action::Quit],
                 _ if quit_two || self.keys.key(key) == Some(Cmd::Quit) => vec![Action::Quit],
-                Key::Char(c) if self.keys.leads_to(c, Cmd::Quit) => {
+                Key::Char(c) if held.is_none() && self.keys.leads_to(c, Cmd::Quit) => {
                     self.prefix = Some(c);
                     vec![]
                 }
@@ -682,10 +682,11 @@ impl App {
             return vec![Action::Help];
         }
         if self.themes.is_some() {
+            let two = self.keys.two(held, key);
             return match key {
-                Key::Char('j') | Key::Down => self.theme_step(true),
-                Key::Char('k') | Key::Up => self.theme_step(false),
-                Key::Char(' ') => self.theme_preview(),
+                Key::Char('j') | Key::Down if two.is_none() => self.theme_step(true),
+                Key::Char('k') | Key::Up if two.is_none() => self.theme_step(false),
+                Key::Char(' ') if two.is_none() => self.theme_preview(),
                 Key::Enter => vec![Action::PickTheme],
                 Key::Esc => vec![Action::CloseThemes],
                 _ => match self.look(key, held) {
@@ -1282,6 +1283,17 @@ mod tests {
         let mut a = remapped(&[("quit", &["zz"])]);
         a.expanded = true;
         assert_eq!(keys(&mut a, &zz), vec![Action::Quit]);
+    }
+
+    #[test]
+    fn a_held_prefix_beats_the_theme_list_and_an_unfinished_one_collapses() {
+        let mut a = remapped(&[("quit", &["zj"])]);
+        a.themes = Some(super::super::themes::List::new(vec!["github-dark".into()], 0, 10));
+        assert_eq!(keys(&mut a, &[Key::Char('z'), Key::Char('j')]), vec![Action::Quit]);
+        let mut a = remapped(&[("quit", &["zq"])]);
+        a.expanded = true;
+        assert_eq!(keys(&mut a, &[Key::Char('z'), Key::Char('z')]), vec![Action::Collapse]);
+        assert!(!a.expanded);
     }
 
     #[test]

@@ -179,13 +179,20 @@ impl Keymap {
                 unknown.push(format!("keys.{name}"));
                 continue;
             };
-            named.push(cmd);
+            let mut parsed = keys.is_empty();
             for k in keys {
                 match parse(k) {
-                    Some(b) if !set.contains(&(b, cmd)) => set.push((b, cmd)),
-                    Some(_) => {}
+                    Some(b) => {
+                        parsed = true;
+                        if !set.contains(&(b, cmd)) {
+                            set.push((b, cmd));
+                        }
+                    }
                     None => notes.push(format!("keys.{name} can't use \"{k}\", ignored")),
                 }
+            }
+            if parsed {
+                named.push(cmd);
             }
         }
         let clash = |i: usize| set.iter().enumerate().any(|(j, &(b, _))| j != i && b.overlaps(set[i].0));
@@ -227,9 +234,7 @@ impl Keymap {
     }
 
     pub fn look(&self, held: Option<char>, key: Key) -> Look {
-        if let (Some(p), Key::Char(c)) = (held, key)
-            && let Some(cmd) = self.get(Bind::Two(p, c))
-        {
+        if let Some(cmd) = self.two(held, key) {
             return Look::Cmd(cmd);
         }
         match key {
@@ -247,6 +252,13 @@ impl Keymap {
             }
             k == Key::Ctrl('c') || look == Look::Cmd(Cmd::Quit)
         })
+    }
+
+    pub fn two(&self, held: Option<char>, key: Key) -> Option<Cmd> {
+        match (held, key) {
+            (Some(p), Key::Char(c)) => self.get(Bind::Two(p, c)),
+            _ => None,
+        }
     }
 
     pub fn leads_to(&self, c: char, cmd: Cmd) -> bool {
@@ -471,6 +483,28 @@ mod tests {
         assert!(!map.quits_in(&chars("zx")) && map.quits_in(&chars("ax")));
         let (map, _, _) = build(&[("quit", &["qq"])]);
         assert!(!map.quits_in(&chars("q")) && map.quits_in(&chars("qq")));
+    }
+
+    #[test]
+    fn a_command_whose_keys_all_fail_keeps_its_defaults() {
+        let (map, _, notes) = build(&[("quit", &["Esc"])]);
+        assert_eq!(map.names(Cmd::Quit), ["q"]);
+        assert_eq!(notes, ["keys.quit can't use \"Esc\", ignored"]);
+        let (map, _, _) = build(&[("quit", &["Esc", "x"])]);
+        assert_eq!(map.names(Cmd::Quit), ["x"]);
+    }
+
+    #[test]
+    fn the_docs_list_every_command_in_order() {
+        let names: Vec<&str> = ALL.iter().map(|(_, n, _)| *n).collect();
+        let mdx = include_str!("../../website/content/docs/config.mdx");
+        let section = mdx.split("## Key bindings").nth(1).unwrap_or("").split("\n## ").next().unwrap_or("");
+        let table: Vec<&str> = section.lines().filter_map(|l| l.strip_prefix("| `")?.split('`').next()).collect();
+        assert_eq!(table, names, "config.mdx key table");
+        let toml = include_str!("../../config.example.toml");
+        let list = toml.split("# Commands:").nth(1).unwrap_or("").split('.').next().unwrap_or("");
+        let listed: Vec<&str> = list.split([',', '#', ' ', '\n']).filter(|w| !w.is_empty()).collect();
+        assert_eq!(listed, names, "config.example.toml command list");
     }
 
     #[test]
