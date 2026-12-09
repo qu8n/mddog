@@ -80,7 +80,7 @@ show_by_default = true
 # two-character key also takes the single key it starts with: find = ["qq"] takes q from quit.
 # A key listed under two commands runs neither, and mddog names it when it starts.
 # An empty list turns a command off. Keys are written as ? shows them: b, B, Ctrl-b, PgUp, PgDn,
-# Space, Backspace, Home, End, Up, Down, Left, Right, or two characters such as gg.
+# Space, Tab, Backspace, Home, End, Up, Down, Left, Right, or two characters such as gg.
 # Ctrl-c and Ctrl-z can't be moved, and Ctrl-c quits from the page and from help.
 # Enter, Esc, the digits, the mouse, and the file list keep their own keys, and so do the
 # find prompt (Ctrl-u clears it, Ctrl-w deletes a word), the link labels, and the theme list

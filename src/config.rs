@@ -98,7 +98,7 @@ impl Config {
             many => Some(format!("Unknown config values {}, using the defaults", many.join(", "))),
         };
         let notes = (!self.key_notes.is_empty()).then(|| self.key_notes.join(". "));
-        let all: Vec<String> = [keys, values, notes].into_iter().flatten().collect();
+        let all: Vec<String> = [notes, keys, values].into_iter().flatten().collect();
         (!all.is_empty()).then(|| all.join(". "))
     }
 }
@@ -756,7 +756,9 @@ mod tests {
         assert_eq!(c.keys.key(Key::Char('b')), Some(Cmd::ScreenUp));
         assert_eq!(c.keys.key(Key::Ctrl('b')), None);
         assert_eq!(c.keys.key(Key::Char('H')), Some(Cmd::Back));
-        assert_eq!(c.unknown_notice().unwrap(), "Unknown config key keys.nope, ignored. keys.back can't use \"Foo\", ignored");
+        assert_eq!(c.unknown_notice().unwrap(), "keys.back can't use \"Foo\", ignored. Unknown config key keys.nope, ignored");
+        let c = parse("x = 1\n[keys]\nback = [\"b\"]\nscreen_up = [\"b\"]\n").unwrap();
+        assert!(c.unknown_notice().unwrap().starts_with("b is in both keys.back and keys.screen_up"));
         let e = parse("[keys]\nback = \"b\"\n").unwrap_err();
         assert!(e.starts_with("line 2: "), "{e}");
     }

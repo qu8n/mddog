@@ -110,6 +110,7 @@ impl Bind {
             Bind::Two(a, b) => return format!("{a}{b}"),
             Bind::One(Key::Char(' ')) => "Space",
             Bind::One(Key::Char(c)) => return c.to_string(),
+            Bind::One(Key::Ctrl('i')) => "Tab",
             Bind::One(Key::Ctrl(c)) => return format!("Ctrl-{c}"),
             Bind::One(Key::Up) => "↑",
             Bind::One(Key::Down) => "↓",
@@ -133,6 +134,7 @@ fn plain(c: char) -> bool {
 pub fn parse(name: &str) -> Option<Bind> {
     let key = match name.to_ascii_lowercase().as_str() {
         "space" => Key::Char(' '),
+        "tab" => Key::Ctrl('i'),
         "backspace" => Key::Backspace,
         "pgup" => Key::PageUp,
         "pgdn" => Key::PageDown,
@@ -146,7 +148,7 @@ pub fn parse(name: &str) -> Option<Bind> {
             if let Some(rest) = lower.strip_prefix("ctrl-") {
                 let mut cs = rest.chars();
                 return match (cs.next(), cs.next()) {
-                    (Some(c), None) if c.is_ascii_lowercase() && !"czhjm".contains(c) => Some(Bind::One(Key::Ctrl(c))),
+                    (Some(c), None) if c.is_ascii_lowercase() && !"czhijm".contains(c) => Some(Bind::One(Key::Ctrl(c))),
                     _ => None,
                 };
             }
@@ -174,6 +176,7 @@ impl Keymap {
     pub fn build(table: &BTreeMap<String, Vec<String>>, unknown: &mut Vec<String>, notes: &mut Vec<String>) -> Keymap {
         let mut set: Vec<(Bind, Cmd)> = vec![];
         let mut named = vec![];
+        let mut refused = vec![];
         for (name, keys) in table {
             let Some(&(cmd, _, _)) = ALL.iter().find(|(_, n, _)| n == name) else {
                 unknown.push(format!("keys.{name}"));
@@ -188,7 +191,7 @@ impl Keymap {
                             set.push((b, cmd));
                         }
                     }
-                    None => notes.push(format!("keys.{name} can't use \"{k}\", ignored")),
+                    None => refused.push(format!("keys.{name} can't use \"{k}\", ignored")),
                 }
             }
             if parsed {
@@ -207,6 +210,7 @@ impl Keymap {
                 }
             }
         }
+        notes.extend(refused);
         let mut map: Vec<(Bind, Cmd)> = Keymap::default().0.into_iter().filter(|(d, c)| !named.contains(c) && !set.iter().any(|(b, _)| b.overlaps(*d))).collect();
         map.extend(set.iter().zip(keep).filter(|(_, k)| *k).map(|(x, _)| *x));
         Keymap(map)
@@ -413,12 +417,14 @@ mod tests {
         }
         assert_eq!(parse("pgup"), Some(Bind::One(Key::PageUp)));
         assert_eq!(parse("SPACE"), Some(Bind::One(Key::Char(' '))));
+        assert_eq!(parse("tab"), Some(Bind::One(Key::Ctrl('i'))));
+        assert_eq!(parse("Tab").map(Bind::name).as_deref(), Some("Tab"));
         assert_eq!(parse("zz"), Some(Bind::Two('z', 'z')));
     }
 
     #[test]
     fn fixed_and_unknown_keys_are_refused() {
-        for k in ["Ctrl-c", "Ctrl-z", "Ctrl-j", "Ctrl-h", "Ctrl-m", "Ctrl-1", "Enter", "Esc", "1", "a1", "Foo", "abc", "", " "] {
+        for k in ["Ctrl-c", "Ctrl-z", "Ctrl-i", "Ctrl-j", "Ctrl-h", "Ctrl-m", "Ctrl-1", "Enter", "Esc", "1", "a1", "Foo", "abc", "", " "] {
             assert_eq!(parse(k), None, "{k}");
         }
     }
@@ -453,6 +459,12 @@ mod tests {
         assert_eq!(map.names(Cmd::Back), ["H"]);
         assert!(map.names(Cmd::ScreenUp).is_empty());
         assert_eq!(notes, ["b is in both keys.back and keys.screen_up, so it does neither"]);
+    }
+
+    #[test]
+    fn clashes_are_named_before_refused_keys() {
+        let (_, _, notes) = build(&[("back", &["Foo", "b"]), ("screen_up", &["b"])]);
+        assert_eq!(notes, ["b is in both keys.back and keys.screen_up, so it does neither", "keys.back can't use \"Foo\", ignored"]);
     }
 
     #[test]
