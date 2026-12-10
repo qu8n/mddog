@@ -35,8 +35,10 @@ The pty tests need a `/dev/shm` bigger than Docker's 64 MB default, so pass `--s
 | `tests/math.rs` | the parser's math against `tests/math.golden`, and the TeX layout of commands taken from those files |
 | `tests/headless.rs` | `--headless` end to end, and the plugin's fixture of its output |
 | `tests/watch.rs` | the file watcher, including saves done as write-then-rename |
+| `tests/nvim.rs` | the Neovim plugin and `mdd --nvim` in an embedded Neovim 0.12, with a fake UI over RPC: the preview, keys and the prompt, the mouse, live edits, scroll sync both ways, links to other files, floats and other tabs over the page, a dropped image, a config reload, the toggle |
 
 - `tests/help.rs` runs `mdd` in a pty as its own session leader, so Ctrl-z can't stop it there. the Ctrl-z tests call `launch` with `job` set, which forks a small job-control parent as a shell does: `mdd` runs in its own foreground group, and the parent passes its stops and exit status up to the test.
+- `tests/nvim.rs` attaches to `nvim --embed` as a UI that says it has a terminal (`stdout_tty`), so it gets what the host sends the terminal, and it answers the probe through `nvim_ui_term_event`. It sets `cell_size`, since there is no TUI to read it from. Without `nvim` 0.12 on the `PATH` the tests pass without running, and say so.
 - `tests/search.rs` is an ordinary test file. Each test makes an `Engine`, loads a Markdown string, and calls the same methods the viewer does. Points on the page come from search rects and the layout, not from fixed pixels. `docs/behavior.md` names these tests.
 - `tests/math.rs` renders each `fixtures/math/` file's `Doc` into one line per block that holds math or a `$`: inline math as `⟨...⟩`, display math as `⟦...⟧`, and code spans in backticks. It must match `tests/math.golden` exactly. `UPDATE_GOLDEN=1 cargo test --test math` rewrites it. `fixtures/math/SOURCES.md` lists where each fixture came from.
 - A unit test in `src/render/highlight/textmate.rs` checks TextMate output against `tests/textmate.golden`. `UPDATE_GOLDEN=1 cargo test` rewrites it.

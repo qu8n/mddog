@@ -1,16 +1,85 @@
 ---
 title: Neovim
-description: Preview the Markdown file you're editing in Neovim with mddog in a split beside it.
+description: Read the Markdown buffer you're editing as mddog's page, in a Neovim window or in a split beside Neovim.
 ---
 
-## Why mddog can't run inside Neovim natively
+The mddog plugin for [Neovim](https://neovim.io) shows the Markdown buffer you edit as mddog's page in a window beside it. It is mddog's own viewer, so the page, its keys and its mouse work as they do in `mdd`.
 
-- The built-in Neovim terminal doesn't support images, which mddog requires
-- A buffer holds only text. Neovim 0.13 adds `vim.ui.img`, but it's still experimental and not recommended for actual use. It also places an image at a fixed screen row and column, not in a window, so a plugin would have to redraw every image on each layout change and rebuild mddog's keys, search, and links in Lua
+## Plugin
 
-## Workaround
+### Requirements
 
-As a workaround, the `:Mddog` command below opens the buffer's file in mddog in a split beside Neovim, using your terminal or multiplexer's own splits.
+- Neovim 0.12 or later
+- mddog, [installed](/docs#install) so that `mdd` is on your `PATH`
+- A terminal mddog [supports](/docs/compatibility), the same as for `mdd`
+
+### Install
+
+The plugin is in the mddog repository. With [lazy.nvim](https://lazy.folke.io):
+
+```lua
+{
+  'qu8n/mddog',
+  ft = 'markdown',
+  opts = {},
+}
+```
+
+With Neovim's own package manager:
+
+```lua
+vim.pack.add({ 'https://github.com/qu8n/mddog' })
+require('mddog').setup({})
+```
+
+Keep the plugin and `mdd` at the same version: update both together.
+
+### Usage
+
+- Open a Markdown file. Its page opens in a window to the right, and the cursor stays in the source
+- Press `<leader>mp` to switch between the page beside the source and the page alone. Press it again in the page alone to bring the source back on the left. It works from any window, a file tree's too: there it switches the tab's page. Your edits, undo history and unsaved changes stay
+- A file opened while the cursor is in the page, from a picker or `:edit`, opens in the source window, at the line the picker chose. With the page alone, a source window opens for it on the left
+- The page follows your unsaved edits as you type
+- Scrolling the source scrolls the page. Scrolling the page scrolls the source as far as it can without moving your cursor
+- In the page, the [keys](/docs/keys) and the [mouse](/docs/mouse) work as in `mdd`. Keys you or your plugins map in Neovim stay yours, as do `:`, `<C-w>` and the leader
+- The mouse wheel and clicks work on the page even while the cursor is in the source
+- Another Markdown file in the source window, opened from a link or any other way, takes the page with it; a link lands on its heading. Any other file there closes the page, as does a link to a text file. With the page alone, a file opened in a new window beside it (as a file tree does) counts as opened in the source window
+- `e` puts the cursor in the source at the place the page shows, and `q` closes the page
+
+The commands `:Mddog open`, `:Mddog close` and `:Mddog toggle` do the same for the current buffer.
+
+### Configuration
+
+These are the defaults:
+
+```lua
+require('mddog').setup({
+  -- The mdd program.
+  cmd = 'mdd',
+  -- Open a page for each Markdown buffer that is opened.
+  auto = true,
+  -- The key that switches between the page beside the source and the page alone. Empty for none.
+  toggle_key = '<leader>mp',
+  -- The terminal's cell size in pixels, { width, height }. Nil reads it from the terminal Neovim runs in.
+  cell_size = nil,
+  -- Links and buttons under the mouse light up as in mdd. Sets 'mousemoveevent'.
+  hover = true,
+})
+```
+
+The page uses your mddog [configuration](/docs/config) and [theme](/docs/themes).
+
+### Limitations
+
+- No file list (`Ctrl-p`) and no going back to the file shown before. Open files the Neovim way instead
+- The mouse moves in whole cells, not pixels, and the pointer keeps Neovim's shape
+- Multi-line messages, such as the output of `:messages`, are drawn over the page with the page showing through, until you press Enter
+- In a terminal that drops images when Neovim clears the screen, the page comes back a moment later
+- In a terminal mddog doesn't support, the page says why once and closes. Markdown buffers opened after that don't open a page on their own until Neovim restarts, but `:Mddog open` tries again
+
+## A split beside Neovim
+
+Where the plugin can't run, such as Neovim before 0.12, the `:Mddog` command below opens the buffer's file in mddog in a split beside Neovim, using your terminal or multiplexer's own splits. Use it instead of the plugin, not with it: both define `:Mddog` and `<leader>mp`.
 
 ### Install
 

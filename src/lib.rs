@@ -12,6 +12,8 @@ pub mod error;
 #[doc(hidden)]
 pub mod headless;
 #[doc(hidden)]
+pub mod nvim;
+#[doc(hidden)]
 pub mod render;
 #[doc(hidden)]
 pub mod render_once;

@@ -48,6 +48,7 @@ See the [docs](https://mddog.dev/docs) for more.
 - [Installation](https://mddog.dev/docs#requirements)
 - [Feature details](https://mddog.dev/docs/markdown)
 - [Claude Code plugin](https://mddog.dev/docs/claude-code)
+- [Neovim plugin](https://mddog.dev/docs/neovim)
 - [Configuration](https://mddog.dev/docs/config)
 
 ## Credits

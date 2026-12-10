@@ -318,6 +318,64 @@ impl Tty {
     /// Asks the terminal what it can do, and waits up to `timeout` for the answer. Returns the bytes that came
     /// after it, which are keys. The shared memory and temp file the graphics queries name live only for the probe.
     pub fn probe(&mut self, timeout: Duration) -> (Probe, Vec<u8>) {
+        let (mut asking, query) = Asking::start(timeout);
+        self.write(query.as_bytes());
+        self.flush();
+        loop {
+            match asking.step(Instant::now()) {
+                Step::Done => break,
+                Step::Send(again, until) => {
+                    self.write(again.as_bytes());
+                    self.flush();
+                    self.read_answer(&mut asking, until);
+                }
+                Step::Wait(until) => self.read_answer(&mut asking, until),
+            }
+        }
+        let (p, keys) = asking.finish();
+        (p, keys)
+    }
+
+    fn read_answer(&mut self, asking: &mut Asking, until: Instant) {
+        let mut buf = std::mem::take(&mut asking.buf);
+        self.read_timeout(&mut buf, until, |b| asking.answered(b));
+        asking.buf = buf;
+    }
+}
+
+/// A capability probe under way. Its host sends the query, feeds it every reply that comes, and calls `step` until
+/// it is done. The terminal host reads the replies from the tty; the Neovim host gets them from `TermResponse`.
+pub struct Asking {
+    shm_name: String,
+    temp_path: String,
+    pub buf: Vec<u8>,
+    stage: Stage,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stage {
+    /// Waiting for the DA1 reply that ends the replies, until the timeout.
+    Da1(Instant),
+    /// DA1 came, and some graphics replies may come after it.
+    Grace(Instant),
+    /// Ghostty answered no graphics query. Asks again until `.0`, waiting for each until `.1`.
+    Retry(Instant, Instant),
+    Done,
+}
+
+/// What a probe's host does next.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Step {
+    /// Waits for replies until then, or until `Asking::answered` says the stage is over.
+    Wait(Instant),
+    /// Sends the bytes to the terminal, then waits.
+    Send(String, Instant),
+    Done,
+}
+
+impl Asking {
+    /// Starts a probe that waits up to `timeout` for the terminal, and the query to send it.
+    pub fn start(timeout: Duration) -> (Asking, String) {
         let (shm_name, temp_path) = (kitty::shm_name(), kitty::temp_path("q"));
         let _ = kitty::shm_write(&shm_name, &[0, 0, 0]);
         let _ = crate::tmp::write_private(std::path::Path::new(&temp_path), &[0, 0, 0]);
@@ -327,30 +385,73 @@ impl Tty {
             b64(&shm_name),
             b64(&temp_path)
         );
-        self.write(q.as_bytes());
-        self.flush();
-        let mut buf = Vec::new();
-        self.read_timeout(&mut buf, Instant::now() + timeout, |b| find_da1(b).is_some());
-        // herdr answers the graphics queries after the DA1 reply. Without this wait, the late replies would
-        // read as no graphics, and then as keys.
-        if find_da1(&buf).is_some() && graphics_replies(&buf) < 3 {
-            self.read_timeout(&mut buf, Instant::now() + GRAPHICS_GRACE, |b| graphics_replies(b) >= 3);
+        (Asking { shm_name, temp_path, buf: Vec::new(), stage: Stage::Da1(Instant::now() + timeout) }, q)
+    }
+
+    pub fn feed(&mut self, reply: &[u8]) {
+        self.buf.extend_from_slice(reply);
+    }
+
+    /// Whether `buf` ends the current stage, so its wait can stop early.
+    pub fn answered(&self, buf: &[u8]) -> bool {
+        match self.stage {
+            Stage::Da1(_) => find_da1(buf).is_some(),
+            Stage::Grace(_) => graphics_replies(buf) >= 3,
+            Stage::Retry(..) => graphics_replies(buf) > 0,
+            Stage::Done => true,
         }
-        if find_da1(&buf).is_some() && graphics_replies(&buf) == 0 && String::from_utf8_lossy(&buf).contains("P>|ghostty") {
-            let until = Instant::now() + GRAPHICS_RETRY;
-            while graphics_replies(&buf) == 0 && Instant::now() < until {
-                self.write(b"\x1b_Gi=4001,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\");
-                self.flush();
-                self.read_timeout(&mut buf, (Instant::now() + GRAPHICS_GRACE).min(until), |b| graphics_replies(b) > 0);
+    }
+
+    pub fn step(&mut self, now: Instant) -> Step {
+        let answered = self.answered(&self.buf);
+        match self.stage {
+            Stage::Da1(until) if !answered && now < until => Step::Wait(until),
+            Stage::Da1(_) if !answered => self.done(),
+            // herdr answers the graphics queries after the DA1 reply. Without this wait, the late replies would
+            // read as no graphics, and then as keys.
+            Stage::Da1(_) if graphics_replies(&self.buf) < 3 => {
+                self.stage = Stage::Grace(now + GRAPHICS_GRACE);
+                self.step(now)
             }
+            Stage::Grace(until) if !answered && now < until => Step::Wait(until),
+            Stage::Da1(_) | Stage::Grace(_) => {
+                if graphics_replies(&self.buf) == 0 && String::from_utf8_lossy(&self.buf).contains("P>|ghostty") {
+                    self.retry(now, now + GRAPHICS_RETRY)
+                } else {
+                    self.done()
+                }
+            }
+            Stage::Retry(_, wait) if !answered && now < wait => Step::Wait(wait),
+            Stage::Retry(until, _) if !answered && now < until => self.retry(now, until),
+            Stage::Retry(..) | Stage::Done => self.done(),
         }
-        kitty::shm_unlink(&shm_name);
-        let _ = std::fs::remove_file(&temp_path);
-        crate::trace::log(format_args!("probe {}", buf.escape_ascii()));
-        let (mut p, keys) = parse_probe(&buf);
+    }
+
+    fn retry(&mut self, now: Instant, until: Instant) -> Step {
+        let wait = (now + GRAPHICS_GRACE).min(until);
+        self.stage = Stage::Retry(until, wait);
+        Step::Send("\x1b_Gi=4001,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\".into(), wait)
+    }
+
+    fn done(&mut self) -> Step {
+        self.stage = Stage::Done;
+        Step::Done
+    }
+
+    /// What the replies say, and the bytes after them, which are keys.
+    pub fn finish(self) -> (Probe, Vec<u8>) {
+        crate::trace::log(format_args!("probe {}", self.buf.escape_ascii()));
+        let (mut p, keys) = parse_probe(&self.buf);
         p.tmux = std::env::var_os("TMUX").is_some();
         p.ghostty_app = std::env::var_os("GHOSTTY_RESOURCES_DIR").is_some();
         (p, keys)
+    }
+}
+
+impl Drop for Asking {
+    fn drop(&mut self) {
+        kitty::shm_unlink(&self.shm_name);
+        let _ = std::fs::remove_file(&self.temp_path);
     }
 }
 
@@ -447,6 +548,35 @@ pub fn pointer(shape: &str) -> String {
     format!("\x1b]22;{shape}\x1b\\")
 }
 
+/// The cell size in pixels of the terminal that process `pid` runs in, as Neovim's TUI does: `ps` names its tty and
+/// `TIOCGWINSZ` on that tty gives the window in cells and pixels. Says why when it can't tell; it never guesses.
+pub fn cell_px_of(pid: u32) -> Result<(u32, u32), String> {
+    let ps = std::process::Command::new("ps").args(["-o", "tty=", "-p", &pid.to_string()]).stderr(std::process::Stdio::null()).output();
+    let ps = ps.map_err(|e| format!("can't run ps to find Neovim's terminal: {}", crate::error::io(&e)))?;
+    let name = String::from_utf8_lossy(&ps.stdout).trim().to_string();
+    if !ps.status.success() || name.is_empty() {
+        return Err(format!("ps finds no process {pid} for Neovim's terminal"));
+    }
+    if name.starts_with('?') {
+        return Err("Neovim's terminal interface has no terminal".into());
+    }
+    let path = if name.starts_with('/') { name } else { format!("/dev/{name}") };
+    let tty = std::os::unix::fs::OpenOptionsExt::custom_flags(OpenOptions::new().read(true), libc::O_NOCTTY)
+        .open(&path)
+        .map_err(|e| format!("can't open Neovim's terminal {path}: {}", crate::error::io(&e)))?;
+    cell_px_in(size_of(tty.as_raw_fd()), &path)
+}
+
+fn cell_px_in(size: Size, path: &str) -> Result<(u32, u32), String> {
+    if size.cols == 0 || size.rows == 0 {
+        return Err(format!("{path} reports no size"));
+    }
+    if size.xpix == 0 || size.ypix == 0 {
+        return Err(format!("the terminal on {path} doesn't report its size in pixels. Set cell_size in the Neovim plugin's setup"));
+    }
+    Ok((u32::from(size.xpix / size.cols), u32::from(size.ypix / size.rows)))
+}
+
 pub fn size_of(fd: i32) -> Size {
     let mut ws = libc::winsize { ws_row: 0, ws_col: 0, ws_xpixel: 0, ws_ypixel: 0 };
     // SAFETY: TIOCGWINSZ writes one winsize through the pointer, and a bad fd only returns an error.
@@ -478,11 +608,11 @@ pub fn title(text: &str) -> String {
     format!("\x1b]2;{}\x1b\\", printable(text))
 }
 
-/// `n` spaces at a cell that the terminal opens as `url` (OSC 8), with `id` joining a link's cells across rows.
+/// `n` spaces from the cursor that the terminal opens as `url` (OSC 8), with `id` joining a link's cells across rows.
 /// Bytes outside printable ASCII are percent-encoded, so a link in a file can't end the sequence.
-pub fn hyperlink(out: &mut String, (row, col): (u16, u16), n: u16, id: usize, url: &str) {
+pub fn hyperlink(out: &mut String, n: u16, id: usize, url: &str) {
     use std::fmt::Write;
-    let _ = write!(out, "\x1b[{row};{col}H\x1b]8;id=mddog-{id};");
+    let _ = write!(out, "\x1b]8;id=mddog-{id};");
     for b in url.bytes() {
         if (0x21..0x7f).contains(&b) {
             out.push(char::from(b));
@@ -493,13 +623,6 @@ pub fn hyperlink(out: &mut String, (row, col): (u16, u16), n: u16, id: usize, ur
     out.push_str("\x1b\\");
     out.extend(std::iter::repeat_n(' ', usize::from(n)));
     out.push_str("\x1b]8;;\x1b\\");
-}
-
-/// `n` plain spaces at a cell, taking back a link `hyperlink` wrote there.
-pub fn unlink(out: &mut String, (row, col): (u16, u16), n: u16) {
-    use std::fmt::Write;
-    let _ = write!(out, "\x1b[{row};{col}H");
-    out.extend(std::iter::repeat_n(' ', usize::from(n)));
 }
 
 pub fn on_panic_restore(saved: Option<libc::termios>, title: bool) {
@@ -849,13 +972,61 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_probe_waits_for_da1_then_late_graphics_then_retries_ghostty() {
+        let t0 = Instant::now();
+        let ms = |n| t0 + Duration::from_millis(n);
+        let all = b"\x1b_Gi=4001;OK\x1b\\\x1b_Gi=4002;OK\x1b\\\x1b_Gi=4003;OK\x1b\\";
+        // Every reply before DA1: done at once.
+        let (mut a, q) = Asking::start(Duration::from_secs(1));
+        assert!(q.ends_with("\x1b[c") && q.contains("a=q,t=s"));
+        assert_eq!(a.step(t0), Step::Wait(a_until(&a)));
+        a.feed(all);
+        a.feed(b"\x1b[?62;22c");
+        assert_eq!(a.step(ms(5)), Step::Done);
+        assert!(a.finish().0.kitty_shm);
+        // No answer: done at the timeout, unanswered.
+        let (mut a, _) = Asking::start(Duration::from_millis(100));
+        assert!(matches!(a.step(t0), Step::Wait(_)));
+        assert_eq!(a.step(ms(200)), Step::Done);
+        assert!(!a.finish().0.answered);
+        // Graphics after DA1, as herdr answers: a grace wait.
+        let (mut a, _) = Asking::start(Duration::from_secs(1));
+        a.feed(b"\x1b[?62;22c");
+        assert_eq!(a.step(ms(10)), Step::Wait(ms(10) + GRAPHICS_GRACE));
+        a.feed(all);
+        assert_eq!(a.step(ms(20)), Step::Done);
+        // Ghostty with no graphics reply: asks again until one comes.
+        let (mut a, _) = Asking::start(Duration::from_secs(1));
+        a.feed(b"\x1bP>|ghostty 1.2\x1b\\\x1b[?62;22c");
+        assert!(matches!(a.step(ms(10)), Step::Wait(_)));
+        let Step::Send(again, wait) = a.step(ms(10) + GRAPHICS_GRACE) else { panic!() };
+        assert!(again.contains("i=4001") && wait > ms(10) + GRAPHICS_GRACE);
+        assert!(matches!(a.step(wait), Step::Send(..)));
+        a.feed(b"\x1b_Gi=4001;OK\x1b\\");
+        assert_eq!(a.step(wait), Step::Done);
+        assert!(a.finish().0.kitty_direct);
+    }
+
+    fn a_until(a: &Asking) -> Instant {
+        match a.stage {
+            Stage::Da1(t) => t,
+            s => panic!("{s:?}"),
+        }
+    }
+
+    #[test]
+    fn a_cell_comes_from_the_pixel_size_or_says_why_not() {
+        assert_eq!(cell_px_in(Size { cols: 160, rows: 45, xpix: 2728, ypix: 1674 }, "/dev/x"), Ok((17, 37)));
+        assert!(cell_px_in(Size { cols: 160, rows: 45, xpix: 0, ypix: 0 }, "/dev/x").unwrap_err().contains("cell_size"));
+        assert!(cell_px_in(Size { cols: 0, rows: 0, xpix: 0, ypix: 0 }, "/dev/x").is_err());
+        assert!(cell_px_of(u32::MAX).is_err());
+    }
+
+    #[test]
     fn a_hyperlink_wraps_spaces_and_encodes_what_could_end_it() {
         let mut out = String::new();
-        hyperlink(&mut out, (3, 5), 2, 7, "https://x.test/a b\x1b\\\u{7}é");
-        assert_eq!(out, "\x1b[3;5H\x1b]8;id=mddog-7;https://x.test/a%20b%1B\\%07%C3%A9\x1b\\  \x1b]8;;\x1b\\");
-        let mut out = String::new();
-        unlink(&mut out, (3, 5), 2);
-        assert_eq!(out, "\x1b[3;5H  ");
+        hyperlink(&mut out, 2, 7, "https://x.test/a b\x1b\\\u{7}é");
+        assert_eq!(out, "\x1b]8;id=mddog-7;https://x.test/a%20b%1B\\%07%C3%A9\x1b\\  \x1b]8;;\x1b\\");
     }
 
     #[test]

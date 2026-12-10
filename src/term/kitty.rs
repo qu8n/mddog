@@ -2,6 +2,7 @@ use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::fs::File;
 use std::io::Write as _;
+use std::ops::RangeInclusive;
 use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::Path;
 
@@ -224,16 +225,23 @@ pub struct Place {
     pub height: u32,
     pub cols: u32,
     pub rows: u32,
-    pub z: u32,
+    pub z: i32,
 }
 
 pub fn place(out: &mut String, p: &Place) {
-    let _ = write!(out, "\x1b[{};{}H\x1b_Ga=p,i={},p=1,x=0,y={},w={},h={},c={},r={},C=1,", p.row + 1, p.col + 1, p.id, p.y, p.width, p.height, p.cols, p.rows);
+    place_part(out, p, 1, 0);
+}
+
+/// Places a part of image `p.id` that starts `x` pixels from its left edge, as placement `part` of the image, so
+/// one image can show in several pieces. Placement 2 is `check`'s.
+pub fn place_part(out: &mut String, p: &Place, part: u32, x: u32) {
+    let _ = write!(out, "\x1b[{};{}H\x1b_Ga=p,i={},p={part},x={x},y={},w={},h={},c={},r={},C=1,", p.row + 1, p.col + 1, p.id, p.y, p.width, p.height, p.cols, p.rows);
     if p.z != 0 {
         let _ = write!(out, "z={},", p.z);
     }
-    // Errors only, so a placement of an image the terminal dropped answers ENOENT.
-    out.push_str("q=1\x1b\\");
+    // Errors only, so a placement of an image the terminal dropped answers ENOENT. Only the first part asks: one
+    // dropped image is one answer.
+    out.push_str(if part == 1 { "q=1\x1b\\" } else { "q=2\x1b\\" });
 }
 
 /// The image a graphics reply says is missing, from the `ENOENT` a terminal answers a placement of an image it
@@ -249,18 +257,34 @@ pub fn gone(apc: &str) -> Option<u32> {
 /// The id that ends a check. No image has it, so the terminal answers ENOENT once it has read the whole check.
 pub const END_CHECK: u32 = u32::MAX;
 
-/// Asks whether the terminal still holds image `id`: places it in one cell as placement 2, then removes that.
-/// Only a missing image answers, with ENOENT.
-pub fn check(out: &mut String, id: u32) {
-    let _ = write!(out, "\x1b[1;1H\x1b_Ga=p,i={id},p=2,c=1,r=1,C=1,q=1\x1b\\\x1b_Ga=d,d=i,i={id},p=2,q=2\x1b\\");
+/// Asks whether the terminal still holds image `id`: places it in one cell as placement 2 at `(row, col)` from 0,
+/// then removes that. Only a missing image answers, with ENOENT.
+pub fn check(out: &mut String, id: u32, (row, col): (u32, u32)) {
+    let _ = write!(out, "\x1b[{};{}H\x1b_Ga=p,i={id},p=2,c=1,r=1,C=1,q=1\x1b\\\x1b_Ga=d,d=i,i={id},p=2,q=2\x1b\\", row + 1, col + 1);
 }
 
 pub fn unplace(out: &mut String, id: u32) {
-    let _ = write!(out, "\x1b_Ga=d,d=i,i={id},p=1,q=2\x1b\\");
+    unplace_part(out, id, 1);
+}
+
+pub fn unplace_part(out: &mut String, id: u32, part: u32) {
+    let _ = write!(out, "\x1b_Ga=d,d=i,i={id},p={part},q=2\x1b\\");
 }
 
 pub fn free(out: &mut String, id: u32) {
     let _ = write!(out, "\x1b_Ga=d,d=I,i={id},q=2\x1b\\");
+}
+
+/// Frees every image with an id in `ids`, whether or not its sender still knows it sent it.
+pub fn free_range(out: &mut String, ids: &RangeInclusive<u32>) {
+    let _ = write!(out, "\x1b_Ga=d,d=R,x={},y={},q=2\x1b\\", ids.start(), ids.end());
+}
+
+/// Ids for images of process `pid` alone: one block of 2^20, above the first million that the standalone viewer
+/// starts in, and short of `END_CHECK`. Whoever knows the block can take every image of the process off the screen.
+pub fn id_block(pid: u32) -> RangeInclusive<u32> {
+    let first = (pid % 4094 + 1) << 20;
+    first..=first + ((1 << 20) - 1)
 }
 
 #[cfg(test)]
@@ -322,6 +346,12 @@ mod tests {
         s.clear();
         place(&mut s, &Place { id: 8, row: 2, col: 0, y: 0, width: 1292, height: 76, cols: 68, rows: 2, z: 1 });
         assert_eq!(s, "\x1b[3;1H\x1b_Ga=p,i=8,p=1,x=0,y=0,w=1292,h=76,c=68,r=2,C=1,z=1,q=1\x1b\\");
+        s.clear();
+        place_part(&mut s, &Place { id: 8, row: 2, col: 40, y: 0, width: 532, height: 76, cols: 28, rows: 2, z: 0 }, 3, 760);
+        assert_eq!(s, "\x1b[3;41H\x1b_Ga=p,i=8,p=3,x=760,y=0,w=532,h=76,c=28,r=2,C=1,q=2\x1b\\");
+        s.clear();
+        unplace_part(&mut s, 8, 3);
+        assert_eq!(s, "\x1b_Ga=d,d=i,i=8,p=3,q=2\x1b\\");
     }
 
     #[test]
@@ -336,8 +366,11 @@ mod tests {
     #[test]
     fn a_check_places_the_image_in_one_cell_and_removes_it() {
         let mut s = String::new();
-        check(&mut s, 7);
+        check(&mut s, 7, (0, 0));
         assert_eq!(s, "\x1b[1;1H\x1b_Ga=p,i=7,p=2,c=1,r=1,C=1,q=1\x1b\\\x1b_Ga=d,d=i,i=7,p=2,q=2\x1b\\");
+        let mut s = String::new();
+        check(&mut s, 7, (4, 30));
+        assert!(s.starts_with("\x1b[5;31H"), "{s:?}");
     }
 
     #[test]
@@ -346,6 +379,18 @@ mod tests {
         let mut s = String::new();
         unplace(&mut s, 7);
         assert_eq!(s, "\x1b_Ga=d,d=i,i=7,p=1,q=2\x1b\\");
+    }
+
+    #[test]
+    fn id_blocks_stay_apart_and_inside_the_ids() {
+        let a = id_block(0);
+        let b = id_block(4093);
+        assert_eq!((*a.start(), *a.end()), (1 << 20, (2 << 20) - 1));
+        assert!(*b.end() < END_CHECK && id_block(4094) == a);
+        assert!(!id_block(7).contains(id_block(8).start()));
+        let mut s = String::new();
+        free_range(&mut s, &a);
+        assert_eq!(s, "\x1b_Ga=d,d=R,x=1048576,y=2097151,q=2\x1b\\");
     }
 
     #[test]

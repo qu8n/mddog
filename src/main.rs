@@ -35,6 +35,7 @@ fn main() {
     let mut options = true;
     let mut headless: Option<u16> = None;
     let mut webp = false;
+    let mut nvim = false;
     let mut render: Option<PathBuf> = None;
     let (mut cols, mut rows, mut scroll, mut dark): (Option<u16>, Option<u16>, Option<u32>, Option<bool>) = (None, None, None, None);
     let cells = |name: &str, v: Option<String>| v.and_then(|n| n.parse().ok()).filter(|n: &u16| (1..=1000).contains(n)).unwrap_or_else(|| usage(&format!("{name} needs a number from 1 to 1000")));
@@ -42,6 +43,8 @@ fn main() {
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--webp" if options => webp = true,
+            // Run by the Neovim plugin, which talks to it over standard input and output.
+            "--nvim" if options => nvim = true,
             "--headless" if options => match args.next().and_then(|n| n.parse().ok()).filter(|&n: &u16| (1..=255).contains(&n)) {
                 Some(n) => headless = Some(n),
                 None => usage("--headless needs a column count from 1 to 255"),
@@ -85,6 +88,12 @@ fn main() {
         _ => fail(&format!("can open only one file at a time, but got {}: {}", files.len(), files.join(", "))),
     };
     config::load().unwrap_or_else(|e| fail(&format!("config: {e}")));
+    if nvim {
+        if files.iter().any(|f| f != "-") {
+            usage("--nvim takes no file: the Neovim plugin sends the buffer");
+        }
+        std::process::exit(mddog::nvim::host::run());
+    }
     if webp && headless.is_none() {
         usage("--webp needs --headless");
     }

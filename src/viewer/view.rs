@@ -1,3 +1,7 @@
+//! The terminal host: runs a `Session` on `/dev/tty`. It owns the terminal (raw mode, the probe, input, signals),
+//! the loading skeleton, the file list and its previews, the Back history, and what only a terminal does: the title,
+//! the resume report, synchronized output, the editor, and Ctrl-z.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,40 +9,24 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::Event;
-use super::app::{self, Action, App, Heading, OnClick};
-use super::cache::{Batch, Cache, Pixels, View};
-use super::chrome::{self, Chrome};
+use super::app::{self, App, OnClick};
+use super::cache::Cache;
 use super::clipboard;
-use super::keys::Cmd;
-use super::link::{self, Link};
+use super::ink;
+use super::link;
 use super::loading::Loader;
 use super::picker::{self, Area, Pick, Picker};
-use super::position;
 use super::preview::{self, Preview};
+use super::session::{Caps, Effect, Geometry, Land, Out, Place, Screen, Session, Start, read_page};
 use crate::appearance::{self, Shown};
-use crate::render::engine::{Engine, Layout, Pointer, Press, Rect, Select};
-use crate::term::kitty::{self, Shm};
+use crate::render::engine::Engine;
 use crate::term::screen;
 use crate::term::{self, Click, Input, Key, Probe, Size, Tty};
-use crate::theme::Theme;
 use crate::{config, editor, resume, trace, watch};
 
-/// How long the page waits on its remote images before it ticks slowly again and prefetches.
-const LATE_LIMIT: Duration = Duration::from_secs(60);
-const DOUBLE_CLICK: Duration = Duration::from_millis(400);
-const COPY_FEEDBACK: Duration = Duration::from_secs(2);
-const NOTICE: Duration = Duration::from_secs(3);
-const UNKNOWN_KEYS_NOTICE: Duration = Duration::from_secs(10);
 const PROBE_WAIT: Duration = Duration::from_secs(1);
 /// When a start with no background answer asks for the scheme again.
 const SCHEME_REASK: Duration = Duration::from_secs(1);
-const CLICK_AGAIN: Duration = Duration::from_millis(300);
-const GLIDE_FRAME: Duration = Duration::from_millis(8);
-const FOLD_IDLE: Duration = Duration::from_secs(1);
-/// How long the page stays still before its OSC 8 link cells come back, so scrolling doesn't rewrite every link each frame.
-const LINK_REST: Duration = Duration::from_millis(200);
-/// The X11 name for the arrow, sent with OSC 22 off text, links and buttons.
-const DEFAULT_POINTER: &str = "left_ptr";
 const SUPPORTED: &str = "Ghostty, Herdr, iTerm2, Kitty, Konsole, WezTerm, or Rex";
 
 /// Why mddog won't run here, when the environment alone tells. Checked before anything goes to the terminal.
@@ -53,6 +41,17 @@ pub fn refusal() -> Option<String> {
     })
 }
 
+/// Why mddog won't run with the terminal its probe found.
+pub fn refusal_after(probe: &term::Probe) -> Option<String> {
+    if probe.no_graphics() {
+        Some(format!("mdd: this terminal can't show images so it can't show the page. mddog needs the Kitty graphics protocol: use {SUPPORTED}."))
+    } else if probe.otty() {
+        Some(no_crop("Otty"))
+    } else {
+        crate::render::text::missing_fonts().map(|m| format!("mdd: {m}"))
+    }
+}
+
 fn no_crop(terminal: &str) -> String {
     format!("mdd: {terminal} doesn't support image cropping, which mddog requires for scrolling. Use {SUPPORTED}.")
 }
@@ -60,112 +59,12 @@ fn no_crop(terminal: &str) -> String {
 /// The longest the input thread waits before it checks `paused` again.
 const INPUT_POLL: Duration = Duration::from_millis(50);
 
-#[derive(Clone, Copy)]
-struct Drag {
-    from: Spot,
-    at: Spot,
-    moved: bool,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Spot {
-    cell: (u16, u16),
-    sub: Option<(f64, f64)>,
-}
-
-/// The parts of the screen: the contents sidebar on the left, the page, and the status row under both.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Region {
-    Sidebar,
-    Page,
-    Status,
-}
-
 /// The last OSC 7577 sequence a run sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Sent {
     Nothing,
     Report,
     Clear,
-}
-
-struct Grid {
-    col0: u16,
-    cell_w: u32,
-    cell_h: u32,
-    top: u32,
-    scale: f64,
-}
-
-impl Grid {
-    fn point(&self, spot: Spot, fx: f64) -> (f64, f64) {
-        let (col, row) = spot.cell;
-        let (fx, fy) = spot.sub.unwrap_or((fx, 0.5));
-        let x = f64::from(col.saturating_sub(1).saturating_sub(self.col0)) + fx;
-        let y = f64::from(row.saturating_sub(1)) + fy;
-        (x * f64::from(self.cell_w) / self.scale, (f64::from(self.top) + y * f64::from(self.cell_h)) / self.scale)
-    }
-}
-
-/// A run of cells on one row that the terminal opens as a link: row and column from 1, width, link index, URL.
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct LinkCell {
-    row: u16,
-    col: u16,
-    n: u16,
-    id: u32,
-    url: String,
-}
-
-/// The cells under each web or mail link box (CSS px on the page), for a view `g.top` device px down,
-/// kept to the page's columns and the view's rows.
-fn link_cells(boxes: &[(Rect, u32, String)], g: &Grid, cols: u16, rows: u16) -> Vec<LinkCell> {
-    let (cw, ch) = (f64::from(g.cell_w), f64::from(g.cell_h));
-    let mut out = vec![];
-    for ([x, y, w, h], id, url) in boxes {
-        if !matches!(Link::of(url), Some(Link::Open(_))) {
-            continue;
-        }
-        let (c0, c1) = centered(x * g.scale / cw, (x + w) * g.scale / cw, cols);
-        let (r0, r1) = centered((y * g.scale - f64::from(g.top)) / ch, ((y + h) * g.scale - f64::from(g.top)) / ch, rows);
-        for row in r0..r1 {
-            if c1 > c0 {
-                out.push(LinkCell { row: row + 1, col: g.col0 + c0 + 1, n: c1 - c0, id: *id, url: url.clone() });
-            }
-        }
-    }
-    out
-}
-
-/// Only the link whose cells hold `pointer` (column, row), on every row it spans. iTerm2 draws a dashed line
-/// under each OSC 8 link over the page's images, so there only the link about to be clicked carries one.
-fn pointed(cells: Vec<LinkCell>, pointer: Option<(u16, u16)>) -> Vec<LinkCell> {
-    let Some(id) = pointer.and_then(|(col, row)| cells.iter().find(|c| c.row == row && (c.col..c.col + c.n).contains(&col))).map(|c| c.id) else {
-        return vec![];
-    };
-    cells.into_iter().filter(|c| c.id == id).collect()
-}
-
-/// The cells from `a` to `b` (in cells) whose centers the span covers, or the one under its middle.
-fn centered(a: f64, b: f64, limit: u16) -> (u16, u16) {
-    let first = (a - 0.5).ceil().max(0.0);
-    let end = (b - 0.5).floor() + 1.0;
-    let (first, end) = if end > first {
-        (first, end)
-    } else {
-        let m = f64::midpoint(a, b).floor().max(0.0);
-        (m, m + 1.0)
-    };
-    (first.min(f64::from(limit)) as u16, end.min(f64::from(limit)) as u16)
-}
-
-fn pixel_spot((x, y): (u16, u16), (cell_w, cell_h): (u32, u32), (cols, rows): (u16, u16)) -> Spot {
-    let (cx, cy) = (f64::from(x) / f64::from(cell_w), f64::from(y) / f64::from(cell_h));
-    let cell = (cx as u16 + 1, cy as u16 + 1);
-    if cell.0 > cols || cell.1 > rows {
-        return Spot { cell: (cell.0.min(cols.max(1)), cell.1.min(rows.max(1))), sub: None };
-    }
-    Spot { cell, sub: Some((cx.fract(), cy.fract())) }
 }
 
 const HC_STAND_IN_CELL: (u16, u16) = (9, 18);
@@ -204,28 +103,62 @@ fn zoom_start_at(start: Size, size: Size, rex: bool, hidpi: bool, early: bool) -
     if (early || stand_in(start)) && !stand_in(size) { size } else { start }
 }
 
-fn read_page(file: &Path, code: bool) -> Result<Vec<u8>, String> {
-    if code { link::read_code(file) } else { std::fs::read(file).map_err(|e| format!("Can't open {}: {}", file.display(), crate::error::io(&e))) }
+/// How the terminal host measures its pane: the window's size, the cell from the window or the probe, and the
+/// page scale, which follows the terminal's font zoom.
+pub struct TtyScreen {
+    fd: i32,
+    probe: Probe,
+    /// The display's backing scale, which the cell size guesses need.
+    display: f64,
+    /// The terminal's size at startup, whose cell height is the page's zoom of 1.
+    start: Size,
+    born: Instant,
+    /// When the last resize not yet taken was sent: the size read then is the one it sent.
+    resize_sent: Option<Instant>,
+    live_cell: Option<(u16, u16)>,
 }
 
-fn code_page(file: &Path, text: &str) -> String {
-    let lang: String = file
-        .extension()
-        .or_else(|| file.file_name())
-        .map(|n| n.to_string_lossy().to_lowercase())
-        .unwrap_or_default()
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '_' | '.' | '#'))
-        .collect();
-    let lang = if matches!(lang.as_str(), "mermaid" | "math") { "" } else { &lang };
-    let longest = text.split(|c| c != '`').map(str::len).max().unwrap_or(0);
-    let fence = "`".repeat(longest.max(2) + 1);
-    let end = if text.is_empty() || text.ends_with('\n') { "" } else { "\n" };
-    format!("{fence}{lang}\n{text}{end}{fence}\n")
-}
+impl Screen for TtyScreen {
+    /// Takes the terminal's size in cells and, when it tells, in pixels: a font size change keeps
+    /// the cells but not their pixels, which the pixel mouse divides by. The page scale follows the
+    /// cell height, so the page zooms with the terminal's font.
+    fn measure(&mut self) -> Geometry {
+        let size = term::size_of(self.fd);
+        let early = settling(self.born, self.resize_sent.take(), Instant::now());
+        let start = zoom_start_at(self.start, size, self.probe.rex(), self.display > 1.0, early);
+        if !cfg!(target_os = "macos") && start != self.start {
+            screen::follow_cell(start.ypix.checked_div(start.rows).unwrap_or(0));
+            self.display = screen::display_scale();
+        }
+        self.start = start;
+        if let Some(c) = self.live_cell.filter(|&c| hc_stand_in(self.start, self.probe.cell) && c != HC_STAND_IN_CELL) {
+            self.probe.cell = Some(c);
+            self.live_cell = None;
+            self.start = size;
+            if !cfg!(target_os = "macos") {
+                screen::follow_cell(c.1);
+                self.display = screen::display_scale();
+            }
+        }
+        let (cell_w, cell_h) = live_cell_px(self.live_cell, size).unwrap_or_else(|| self.probe.cell_px(size, self.display));
+        let base = self.probe.cell_px(self.start, self.display).1;
+        let scale = page_scale(self.display, cell_h, base);
+        if trace::enabled() {
+            let s = size;
+            trace::mark(&format!("size {}x{} cells, {}x{} px, cell {}x{} px, probe cell {:?}, scale {}", s.cols, s.rows, s.xpix, s.ypix, cell_w, cell_h, self.probe.cell, scale));
+        }
+        Geometry { size, cell: (cell_w, cell_h), scale }
+    }
 
-fn snapper(engine: &Engine, scale: f64) -> impl FnMut(u32, u32) -> Option<Pixels> + '_ {
-    move |top, height| engine.snapshot(f64::from(top) / scale, f64::from(height) / scale, scale, |n| Shm::create(kitty::shm_name(), n))
+    /// The first page lays out at a guessed scale while a thread reads the real one.
+    fn settle_scale(&mut self) -> bool {
+        let real = screen::display_scale();
+        if real == self.display {
+            return false;
+        }
+        self.display = real;
+        true
+    }
 }
 
 /// A file the viewer left for another one, to go back to.
@@ -238,117 +171,32 @@ struct Visit {
     place: Place,
 }
 
-enum Land {
-    Heading(String),
-    Line(u32),
-}
-
-/// Where a page was, in its content rather than its rows, so a new layout can come back to it.
-struct Place {
-    /// The view, None at the top.
-    view: Option<position::Anchor>,
-    /// Each Backspace row, as `back_anchors` takes them.
-    back: Vec<Option<position::Anchor>>,
-    /// The source the anchors were taken from.
-    src: String,
-}
-
 pub struct Viewer {
-    theme_pick: Option<(Vec<config::Choice>, Option<&'static Theme>)>,
-    shown: Shown,
+    s: Session<TtyScreen>,
     watcher: Option<notify::RecommendedWatcher>,
     loader: Option<Loader>,
     tty: Tty,
-    engine: Engine,
-    file: PathBuf,
-    name: String,
     rx: Receiver<Event>,
     tx: Sender<Event>,
     paused: Arc<AtomicBool>,
     probe: Probe,
-    /// Device pixels per CSS pixel on the page: the display's scale times the font zoom (see `page_scale`).
-    scale: f64,
-    /// The display's backing scale, which the cell size guesses need.
-    display: f64,
-    /// The terminal's size at startup, whose cell height is the page's zoom of 1.
-    start: Size,
-    cell_w: u32,
-    cell_h: u32,
-    size: Size,
-    last_event: Instant,
-    src: String,
-    stamp: Vec<u8>,
-    app: App,
-    layout: Layout,
-    matches: Vec<Vec<Rect>>,
-    drag: Option<Drag>,
-    bar_held: bool,
-    last_press: Option<(Instant, u16, u16)>,
-    targets: Vec<Rect>,
-    /// The pointer shape last sent with OSC 22.
-    pointer: &'static str,
-    /// Where the last move was hit-tested, with the scroll it was drawn at, so a repeat does nothing.
-    hover_at: Option<(Spot, u32)>,
-    /// The last move was over the page, so leaving it must clear the page's hover.
-    hover_page: bool,
-    copy_until: Option<Instant>,
-    notice_until: Option<Instant>,
-    quit_armed: Option<Instant>,
-    /// Set when cells outside the page may hold old text or the terminal's own background, after help, the file list,
-    /// a resize, or a return from the editor. The next frame clears the screen in the theme color.
-    needs_clear: bool,
-    stdin: bool,
-    code: bool,
-    base: PathBuf,
-    doc_px: u32,
-    phase: u32,
-    cache: Cache,
-    img_col: u16,
-    img_cols: u16,
-    unknown_keys_due: bool,
-    /// The OSC 8 link cells on screen, with `open_links = "terminal"`.
-    linked: Vec<LinkCell>,
-    /// When the page last moved, plus `LINK_REST`: until then, frames write no link cells.
-    links_due: Option<Instant>,
-    /// Whether the page loaded. A missing page makes the next re-render or file event try again.
-    loaded: bool,
-    theme: &'static Theme,
-    /// A click changed the page (a copy, a disclosure, a button) since it loaded, which a reload undoes.
-    touched: bool,
-    /// Until when the page waits on its remote images: a fast tick, and no prefetch. They still arrive after it.
-    late: Option<Instant>,
+    cell_moved: bool,
+    /// When to ask for the scheme again, after a start with no background answer.
+    scheme_due: Option<Instant>,
     resize: app::Debounce,
     quit: bool,
     /// Whether a file is loaded. False while the list that `mdd` started with is up.
     opened: bool,
     sent: Sent,
+    /// Bytes for the terminal that `flush` gathers, so a frame goes out in one write.
+    pending: Vec<u8>,
     picker: Option<Picker>,
     listing: bool,
     preview: Option<Preview>,
     /// The window title last sent, cleared when the terminal comes back from the editor.
     titled: String,
     title_saved: Option<String>,
-    page_stale: bool,
     history: Vec<Visit>,
-    /// Where `render_doc` puts the page instead of the top.
-    restore_at: Option<Place>,
-    /// Where `render_doc` scrolls to on a page opened by a link.
-    land_on: Option<Land>,
-    /// The running glide and the position it last drew.
-    glide: Option<(app::Glide, u32)>,
-    /// The scroll position `show` last drew, where a new glide starts.
-    drawn: u32,
-    /// The tiles a new glide passes over, which the next `show` sends with its first frame.
-    path: Vec<usize>,
-    /// When the last jump key came, for `app::REPEAT`.
-    last_jump: Option<Instant>,
-    born: Instant,
-    /// When the last resize not yet taken was sent: the size read then is the one it sent.
-    resize_sent: Option<Instant>,
-    live_cell: Option<(u16, u16)>,
-    cell_moved: bool,
-    /// When to ask for the scheme again, after a start with no background answer.
-    scheme_due: Option<Instant>,
 }
 
 pub fn run(file: PathBuf, stdin: bool) -> i32 {
@@ -472,14 +320,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         }
     }
     let scheme_due = (!probe.background).then(|| Instant::now() + SCHEME_REASK);
-    let refusal = if probe.no_graphics() {
-        Some(format!("mdd: this terminal can't show images so it can't show the page. mddog needs the Kitty graphics protocol: use {SUPPORTED}."))
-    } else if probe.otty() {
-        Some(no_crop("Otty"))
-    } else {
-        crate::render::text::missing_fonts().map(|m| format!("mdd: {m}"))
-    };
-    if let Some(refusal) = refusal {
+    if let Some(refusal) = refusal_after(&probe) {
         drop(loader);
         drop(picker);
         tty.write(term::leave(config::get().sets_title()).as_bytes());
@@ -491,90 +332,49 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     let size = tty.size();
     trace::mark("size read");
     let display = engine.scale.get();
-    let scale = display;
-    let (cell_w, cell_h) = probe.cell_px(size, display);
-    if let Some(l) = &loader {
-        l.tune(scale, (cell_w, cell_h), size, shown);
-    }
+    let screen = TtyScreen { fd: tty.fd, probe: probe.clone(), display, start: size, born: Instant::now(), resize_sent: None, live_cell: None };
     let cache = Cache::new(probe.storage_limit(), probe.herdr() || probe.rex(), probe.medium(), 1 + (std::process::id() % 1000) * 1000);
-    let base = crate::render::images::base_dir(&file, stdin);
+    let caps = Caps {
+        sync: probe.sync,
+        pixel_mouse: probe.pixel_mouse,
+        rex: probe.rex(),
+        hand: probe.hand(),
+        link_terminal: link::terminal_name(&probe.version, std::env::var("LC_TERMINAL").ok().as_deref()),
+    };
+    let listing = picker.is_some();
+    let mut s = Session::new(screen, Start { file, stdin, name, engine, cache, shown, caps, listing });
+    if let Some(l) = &loader {
+        let g = s.geometry();
+        l.tune(g.scale, g.cell, g.size, shown);
+        s.set_loading();
+    }
     let mut p = Viewer {
+        s,
         watcher: None,
         loader,
         tty,
-        engine,
-        file,
-        name,
         rx,
         tx,
         paused,
         probe,
-        scale,
-        display,
-        start: size,
-        cell_w,
-        cell_h,
-        size,
-        last_event: Instant::now(),
-        src: String::new(),
-        stamp: Vec::new(),
-        app: App::with_gutter(config::get().line_numbers).with_keys(config::get().keys.clone()),
-        layout: Layout::default(),
-        matches: vec![],
-        drag: None,
-        bar_held: false,
-        last_press: None,
-        targets: vec![],
-        pointer: DEFAULT_POINTER,
-        hover_at: None,
-        hover_page: false,
-        copy_until: None,
-        notice_until: None,
-        quit_armed: None,
-        needs_clear: false,
-        stdin,
-        code: false,
-        base,
-        doc_px: 0,
-        phase: 0,
-        cache,
-        img_col: 0,
-        img_cols: size.cols,
-        unknown_keys_due: config::get().unknown_notice().is_some(),
-        linked: Vec::new(),
-        links_due: None,
-        loaded: false,
-        theme: config::get().themes.light,
-        shown,
-        theme_pick: None,
-        touched: false,
-        late: None,
-        glide: None,
-        drawn: 0,
-        path: vec![],
-        last_jump: None,
-        born: Instant::now(),
-        resize_sent: None,
-        live_cell: None,
         cell_moved: false,
         scheme_due,
         resize: app::Debounce::default(),
         quit: false,
-        opened: picker.is_none(),
+        opened: !listing,
         sent: Sent::Nothing,
-        listing: picker.is_some(),
+        pending: Vec::new(),
+        listing,
         titled: String::new(),
         title_saved: config::get().sets_title().then(|| config::get().window_title.clone()),
-        page_stale: false,
         picker,
         preview: None,
         history: Vec::new(),
-        restore_at: None,
-        land_on: None,
     };
     let mut leftover = leftover;
     if p.listing {
-        p.settle_scale();
+        p.s.settle_scale();
+        p.flush();
         p.show();
         p.report();
         crate::sweep::spawn();
@@ -589,12 +389,12 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
             Ok(Ok(v)) => break v,
             Ok(Err(e)) => {
                 p.shutdown();
-                eprintln!("mdd: {}: {}", term::printable(&p.file.display().to_string()), crate::error::io(&e));
+                eprintln!("mdd: {}: {}", term::printable(&p.s.file().display().to_string()), crate::error::io(&e));
                 return 1;
             }
             Err(RecvTimeoutError::Disconnected) => {
                 p.shutdown();
-                eprintln!("mdd: can't render {}", term::printable(&p.file.display().to_string()));
+                eprintln!("mdd: can't render {}", term::printable(&p.s.file().display().to_string()));
                 return 1;
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -614,16 +414,18 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     };
     trace::mark("markdown rendered");
     p.report();
-    p.render_doc(first.0, first.1, false);
+    p.s.render_doc(first.0, first.1, false);
+    p.flush();
     trace::mark("first paint sent");
     crate::sweep::spawn();
     if !p.probe.answered {
-        p.notify_with("The terminal did not answer. A blank page means it can't show images", OnClick::Hints, Duration::from_secs(15));
-    } else if std::str::from_utf8(&p.stamp).is_err() {
-        p.notify("Some bytes are not UTF-8 and show as �");
-    } else if !p.stdin && !picker::listed(&p.file) {
-        p.notify(&format!("Not a {} file, shown as Markdown", crate::config::get().file_list.names()));
+        p.s.notify_with("The terminal did not answer. A blank page means it can't show images", OnClick::Hints, Duration::from_secs(15));
+    } else if std::str::from_utf8(p.s.stamp()).is_err() {
+        p.s.notify("Some bytes are not UTF-8 and show as �");
+    } else if !p.s.stdin() && !picker::listed(p.s.file()) {
+        p.s.notify(&format!("Not a {} file, shown as Markdown", crate::config::get().file_list.names()));
     }
+    p.flush();
     p.start_threads(leftover);
     p.event_loop();
     p.shutdown();
@@ -632,6 +434,146 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
 }
 
 impl Viewer {
+    /// Writes what the session asked for since the last call, in order, and does its effects.
+    fn flush(&mut self) {
+        loop {
+            let outs = self.s.take_out();
+            if outs.is_empty() {
+                self.send();
+                return;
+            }
+            for o in outs {
+                self.write_out(o);
+            }
+        }
+    }
+
+    fn send(&mut self) {
+        if !self.pending.is_empty() {
+            self.tty.write(&std::mem::take(&mut self.pending));
+            self.tty.flush();
+        }
+    }
+
+    fn write_out(&mut self, o: Out) {
+        match o {
+            Out::FrameBegin { clear } => {
+                // The skeleton drew until now, so it stops before the frame's first byte.
+                if let Some(l) = self.loader.take() {
+                    l.finish();
+                }
+                let mut out = String::new();
+                if self.probe.sync {
+                    out.push_str(term::SYNC_BEGIN);
+                }
+                let title = window_title(self.title_saved.as_deref(), &config::get().window_title, self.listing, self.s.name());
+                if let Some(title) = title.filter(|t| self.titled != *t) {
+                    out.push_str(&term::title(&title));
+                    self.titled = title;
+                }
+                if clear {
+                    out.push_str(&format!("{}{}", self.s.palette().reset(), term::CLEAR));
+                }
+                self.pending.extend_from_slice(out.as_bytes());
+            }
+            Out::FrameEnd => {
+                if self.probe.sync {
+                    self.pending.extend_from_slice(term::SYNC_END.as_bytes());
+                }
+                self.send();
+                self.s.frame_sent();
+            }
+            Out::Sync(on) => {
+                if self.probe.sync {
+                    self.pending.extend_from_slice(if on { term::SYNC_BEGIN } else { term::SYNC_END }.as_bytes());
+                }
+                if !on {
+                    self.send();
+                }
+            }
+            Out::Clear => {
+                let clear = format!("{}{}", self.s.palette().reset(), term::CLEAR);
+                self.pending.extend_from_slice(clear.as_bytes());
+            }
+            Out::Kitty(bytes) => self.pending.extend_from_slice(&bytes),
+            Out::Text(text) => self.pending.extend_from_slice(ink::sgr(&text).as_bytes()),
+            Out::Listing => self.draw_list(),
+            Out::Effect(e) => {
+                self.send();
+                self.effect(e);
+            }
+        }
+    }
+
+    fn effect(&mut self, e: Effect) {
+        match e {
+            // The OSC 52 write sits between frames, so it never splits a tile.
+            Effect::Copy(text) => {
+                self.tty.write(clipboard::copy(&text).as_bytes());
+                self.tty.flush();
+            }
+            Effect::Pointer(shape) => self.tty.write(term::pointer(shape).as_bytes()),
+            Effect::OpenUrl(url) => {
+                let tx = self.tx.clone();
+                let result = link::open(url.clone(), move |m| drop(tx.send(Event::Notice(m))));
+                self.s.url_opened(&url, result);
+            }
+            Effect::OpenFile { path, land, code, bytes } => self.open(path, bytes, land, code),
+            Effect::Quit => self.user_quit(),
+            Effect::Suspend => self.suspend(),
+            Effect::Editor => self.edit(),
+            Effect::Reload => {
+                if self.reload_config() {
+                    self.show();
+                }
+            }
+            Effect::Browse => self.browse(),
+            Effect::BackFile => self.back_file(),
+        }
+    }
+
+    fn show(&mut self) {
+        self.s.show();
+        self.flush();
+    }
+
+    fn reload_config(&mut self) -> bool {
+        let old = config::get();
+        let new = match config::reload() {
+            Ok(c) => c,
+            Err(e) => {
+                let note = format!("Kept the old config: {e}");
+                return self.note(&note);
+            }
+        };
+        self.s.adopt_config(old, new, self.opened);
+        if let Some(p) = self.picker.as_mut() {
+            p.configure(&old.file_list.preview, &new.file_list.preview);
+            if self.listing && old.file_list.extensions != new.file_list.extensions {
+                p.list(self.tx.clone());
+            }
+        }
+        if let Some(l) = &self.loader {
+            let g = self.s.geometry();
+            l.tune(g.scale, g.cell, g.size, self.s.shown());
+        }
+        let note = new.unknown_notice().unwrap_or_else(|| "Reloaded the config".into());
+        self.note(&note)
+    }
+
+    fn note(&mut self, msg: &str) -> bool {
+        match self.picker.as_mut().filter(|_| self.listing) {
+            Some(p) => {
+                p.note = Some(msg.to_string());
+                true
+            }
+            None => {
+                self.s.notify(msg);
+                false
+            }
+        }
+    }
+
     fn start_threads(&mut self, leftover: Vec<u8>) {
         let tx = self.tx.clone();
         let paused = self.paused.clone();
@@ -643,9 +585,9 @@ impl Viewer {
 
     fn watch(&mut self) {
         self.watcher = None;
-        if self.opened && self.live() {
+        if self.opened && !self.s.stdin() {
             let tx = self.tx.clone();
-            self.watcher = watch::spawn(&self.file, move || {
+            self.watcher = watch::spawn(self.s.file(), move || {
                 let _ = tx.send(Event::FileChanged);
             });
             if self.watcher.is_some() {
@@ -656,16 +598,10 @@ impl Viewer {
 
     fn event_loop(&mut self) {
         while !self.quit {
-            self.note_unknown_keys();
-            let busy = self.late.is_some() || self.resize.pending() || self.prefetch_target().is_some();
-            let mut timeout = if self.glide.is_some() {
-                GLIDE_FRAME
-            } else if busy {
-                Duration::from_millis(15)
-            } else {
-                Duration::from_millis(400)
-            };
-            for due in self.copy_until.iter().chain(&self.notice_until).chain(&self.links_due).chain(&self.scheme_due) {
+            self.s.note_unknown_keys();
+            self.flush();
+            let mut timeout = self.s.wait(self.resize.pending());
+            if let Some(due) = self.scheme_due {
                 timeout = timeout.min(due.saturating_duration_since(Instant::now()));
             }
             let mut events = Vec::new();
@@ -678,7 +614,7 @@ impl Viewer {
                 events.push(e);
             }
             if !events.is_empty() {
-                self.last_event = Instant::now();
+                self.s.touch();
             }
             // Only the last of a run of moves matters, so a fast pointer costs one hit-test per batch.
             let is_move = |e: &Event| matches!(e, Event::Key(Key::Mouse(Click::Move, ..)));
@@ -687,26 +623,16 @@ impl Viewer {
             for (e, _) in events.into_iter().zip(stale).filter(|(_, stale)| !stale) {
                 // Anything but a move can change what lies under a still pointer.
                 if !is_move(&e) {
-                    self.stale_hover();
+                    self.s.stale_hover();
                 }
                 need_show |= self.handle(e);
+                self.flush();
                 if self.quit {
                     return;
                 }
             }
-            need_show |= self.copy_due();
-            if self.notice_until.is_some_and(|due| Instant::now() >= due) {
-                self.notice_until = None;
-                self.app.clear_notice();
-                self.draw_chrome();
-            }
-            if need_show {
-                self.show();
-            }
-            if self.links_due.is_some_and(|due| Instant::now() >= due) {
-                self.links_due = None;
-                self.relink();
-            }
+            self.s.after_events(need_show);
+            self.flush();
             if self.scheme_due.is_some_and(|due| Instant::now() >= due) {
                 self.scheme_due = None;
                 if !self.probe.background {
@@ -714,19 +640,8 @@ impl Viewer {
                 }
             }
             self.tick();
-            // The page moved or changed under a still pointer, so what it hovers may have changed.
-            // The hit test runs after the frame went out, and not at all during a glide. It comes after `tick`, which draws a glide's last frame.
-            if let Some((spot, px)) = self.hover_at
-                && px != self.shown_px()
-                && self.glide.is_none()
-                && !self.listing
-                && self.drag.is_none()
-                && !self.bar_held
-                && !self.app.toc_bar_held()
-                && self.hover(spot)
-            {
-                self.show();
-            }
+            self.s.rehover();
+            self.flush();
         }
     }
 
@@ -737,20 +652,21 @@ impl Viewer {
                 false
             }
             Event::Resize(sent) => {
-                self.resize_sent = Some(sent);
-                if self.tty.size().xpix == 0 && self.probe.cell.is_some() {
+                self.s.screen.resize_sent = Some(sent);
+                if self.tty.size().xpix == 0 && self.s.screen.probe.cell.is_some() {
                     self.tty.write(b"\x1b[16t");
                     self.tty.flush();
                 }
                 // The first real size of a Rex block skips the wait: nothing of the page shows until it comes.
                 let now = Instant::now();
-                let waiting = self.probe.rex() && self.size.unknown(true);
+                let waiting = self.probe.rex() && self.s.size().unknown(true);
                 self.resize.poke(if waiting { now.checked_sub(app::RESIZE_DEBOUNCE).unwrap_or(now) } else { now });
-                self.glide.take().is_some()
+                self.s.stop_glide()
             }
             Event::Cell(c) => {
-                if self.live_cell.or(self.probe.cell) != Some(c) && !hc_stand_in(self.tty.size(), Some(c)) {
-                    self.live_cell = Some(c);
+                let screen = &mut self.s.screen;
+                if screen.live_cell.or(screen.probe.cell) != Some(c) && !hc_stand_in(self.tty.size(), Some(c)) {
+                    screen.live_cell = Some(c);
                     self.cell_moved = true;
                     self.resize.poke(Instant::now());
                 }
@@ -766,21 +682,13 @@ impl Viewer {
                 self.handle(Event::Background(dark))
             }
             Event::Scheme(dark) | Event::Background(dark) => {
-                self.shown.set_dark(dark);
                 if let Some(l) = &self.loader {
-                    l.tune(self.scale, (self.cell_w, self.cell_h), self.size, self.shown);
+                    let mut shown = self.s.shown();
+                    shown.set_dark(dark);
+                    let g = self.s.geometry();
+                    l.tune(g.scale, g.cell, g.size, shown);
                 }
-                if self.listing {
-                    return true;
-                }
-                if self.opened && self.theme_stale() {
-                    self.rerender_keep();
-                }
-                false
-            }
-            Event::Gone(kitty::END_CHECK) => {
-                self.cache.end_check();
-                false
+                self.s.set_dark(dark, self.opened)
             }
             Event::Gone(id) if self.preview.as_ref().is_some_and(|p| p.owns(id)) => {
                 let mut out = String::new();
@@ -790,49 +698,38 @@ impl Viewer {
                 self.tty.write(out.as_bytes());
                 self.listing
             }
-            Event::Gone(id) => {
-                // A terminal that drops one image without telling mddog has likely dropped others. Only inside a
-                // synchronized update, so the one-cell placements never show.
-                let mut out = term::SYNC_BEGIN.to_string();
-                if self.probe.sync && self.cache.holds(id) && self.cache.check(&mut out) {
-                    out.push_str(term::SYNC_END);
-                    self.tty.write(out.as_bytes());
-                    self.tty.flush();
-                }
-                let v = self.view();
-                let again = self.cache.lost(id, &self.cache.visible(&v), v.width);
-                trace::log(format_args!("gone id={id} again={again} resident={}", self.cache.resident()));
-                again
-            }
+            Event::Gone(id) => self.s.gone(id),
             Event::Reload => self.reload_config(),
             Event::FileChanged if !self.opened => false,
             Event::FileChanged => {
                 trace::mark("file event");
-                self.reload_if_changed();
+                self.s.reload_if_changed();
                 false
             }
             Event::Listed => self.picker.as_mut().is_some_and(Picker::receive) && self.listing,
             Event::Previewed => self.take_previews(),
             Event::Notice(m) => {
-                self.notify(&m);
+                self.s.notify(&m);
                 false
             }
             Event::Key(Key::Mouse(click, x, y)) if self.listing && click == Click::Move => {
-                self.hover_at = Some((self.spot(x, y), u32::MAX));
+                let spot = self.s.spot(x, y);
+                self.s.point_at(spot);
                 false
             }
             Event::Key(k) if self.listing => {
                 trace::log(format_args!("key {k:?}"));
                 let k = match k {
                     Key::Mouse(click, x, y) => {
-                        let spot = self.spot(x, y);
-                        self.hover_at = Some((spot, u32::MAX));
+                        let spot = self.s.spot(x, y);
+                        self.s.point_at(spot);
                         Key::Mouse(click, spot.cell.0, spot.cell.1)
                     }
                     k => k,
                 };
+                let size = self.s.size();
                 let Some(p) = self.picker.as_mut() else { return false };
-                let pick = p.handle(k, self.size.cols, self.size.rows);
+                let pick = p.handle(k, size.cols, size.rows);
                 if pick == Pick::Close {
                     p.halt();
                 }
@@ -847,11 +744,7 @@ impl Viewer {
                         self.listing = false;
                         self.report();
                         self.end_preview();
-                        if !self.page_stale && !self.theme_stale() && self.app.toc_cols(self.size.cols) == self.img_col {
-                            return true;
-                        }
-                        self.rerender_keep();
-                        false
+                        self.s.unlist()
                     }
                     Pick::Close | Pick::Quit => {
                         self.user_quit();
@@ -863,1343 +756,13 @@ impl Viewer {
                     }
                 }
             }
-            Event::Key(k) => {
-                trace::log(format_args!("key {k:?}"));
-                // A wheel scroll can be the first thing the pointer does, so it records the spot too.
-                if let Key::WheelUp(x, y) | Key::WheelDown(x, y) | Key::WheelLeft(x, y) | Key::WheelRight(x, y) = k {
-                    self.hover_at = Some((self.spot(x, y), u32::MAX));
-                }
-                let k = match k {
-                    Key::WheelLeft(x, y) => {
-                        let (col, row) = self.spot(x, y).cell;
-                        Key::WheelLeft(col, row)
-                    }
-                    Key::WheelRight(x, y) => {
-                        let (col, row) = self.spot(x, y).cell;
-                        Key::WheelRight(col, row)
-                    }
-                    Key::WheelUp(x, y) | Key::WheelDown(x, y) => {
-                        let (col, row) = self.spot(x, y).cell;
-                        if self.region((col, row)) == Region::Sidebar && self.app.themes.is_some() && !self.app.help && !self.app.expanded {
-                            let actions = self.app.theme_wheel(matches!(k, Key::WheelDown(..)));
-                            return self.act_all(actions);
-                        }
-                        if self.region((col, row)) == Region::Sidebar
-                            && !self.app.help
-                            && !self.app.expanded
-                            && let Some(actions) = self.app.toc_wheel(matches!(k, Key::WheelDown(..)))
-                        {
-                            return self.act_all(actions);
-                        }
-                        if matches!(k, Key::WheelUp(..)) { Key::WheelUp(col, row) } else { Key::WheelDown(col, row) }
-                    }
-                    k => k,
-                };
-                if let Key::Mouse(click, x, y) = k {
-                    // A press ends a glide first, so the press and its release hit the same page.
-                    let mut unlabeled = false;
-                    if click == Click::Press {
-                        let ended = self.app.click();
-                        unlabeled = self.act_all(ended);
-                        if self.glide.take().is_some() {
-                            self.show();
-                        }
-                    }
-                    let spot = self.spot(x, y);
-                    if click != Click::Move {
-                        self.hover_at = Some((spot, u32::MAX));
-                    }
-                    let on_hint = self.region(spot.cell) == Region::Status && self.chrome().hint_at(spot.cell.0).is_some();
-                    // A move is not a click, so it never closes help or the expanded diagram.
-                    if click != Click::Move
-                        && let Some(actions) = self.app.modal_click(click == Click::Press, on_hint)
-                    {
-                        return self.act_all(actions) | unlabeled;
-                    }
-                    return self.mouse_event(click, spot) | unlabeled;
-                }
-                let stopped = self.app.instant(k) && self.glide.take().is_some();
-                let actions = self.app.handle(k);
-                self.act_all(actions) || stopped
-            }
-        }
-    }
-
-    fn act_all(&mut self, actions: Vec<Action>) -> bool {
-        let mut show = false;
-        for a in actions {
-            show |= self.act(a);
-        }
-        show
-    }
-
-    fn act(&mut self, a: Action) -> bool {
-        match a {
-            Action::Scroll => {
-                self.glide = None;
-                true
-            }
-            Action::Glide => {
-                self.start_glide();
-                true
-            }
-            Action::Status => {
-                self.draw_chrome();
-                false
-            }
-            Action::Quit => {
-                self.user_quit();
-                false
-            }
-            Action::Search(q) => {
-                self.glide = None;
-                let m = self.engine.search(&q, None);
-                self.set_matches(m);
-                let rows = self.match_rows();
-                for b in self.app.set_matches(rows) {
-                    self.act(b);
-                }
-                true
-            }
-            Action::Current(i) => {
-                let rects = self.engine.search_current(i);
-                self.invalidate(&rects);
-                if let Some(r) = self.matches.get(i).and_then(|m| m.first()) {
-                    trace::log(format_args!("match {i}/{} rect={:.1},{:.1},{:.1},{:.1}", self.matches.len(), r[0], r[1], r[2], r[3]));
-                }
-                true
-            }
-            Action::ClearSearch => {
-                self.engine.search_clear();
-                self.set_matches(Vec::new());
-                true
-            }
-            Action::ToggleToc if self.app.toc_visible && app::toc_width(self.size.cols) == 0 => {
-                self.app.hide_toc();
-                self.notify(&format!("Too narrow for the table of contents. It needs {} columns", app::TOC_MIN_COLS));
-                false
-            }
-            Action::ToggleToc => {
-                self.rerender_keep();
-                false
-            }
-            Action::ToggleWrap => {
-                self.engine.set_wrap(self.app.wrap);
-                self.relayout();
-                false
-            }
-            Action::ToggleGutter => {
-                self.engine.set_gutter(self.app.gutter);
-                self.relayout();
-                false
-            }
-            Action::ScrollView(cells) => {
-                let (top, height) = self.view_css();
-                let bottom = top + height;
-                let dx = f64::from(cells) * f64::from(self.cell_w) / self.scale;
-                let rects = self.engine.code_scroll_view(top, bottom, dx);
-                let moved = self.slide(&rects);
-                if !moved {
-                    self.notify("Nothing on screen scrolls further sideways");
-                }
-                moved
-            }
-            Action::Notice(n) => {
-                self.notify(&n);
-                false
-            }
-            // The help takes the page's colors. When the light or dark setting changed since the page was
-            // drawn, reload it first; the reload draws the help.
-            Action::Help if self.theme_stale() => {
-                self.rerender_keep();
-                false
-            }
-            Action::Help => true,
-            Action::Collapse => {
-                let rects = self.engine.collapse();
-                self.redraw(&rects)
-            }
-            Action::CopySelection => {
-                self.copy_selection();
-                false
-            }
-            Action::Suspend => {
-                self.suspend();
-                false
-            }
-            Action::ScrollCode(col, row, cells) => {
-                if self.region((col, row)) != Region::Page {
-                    return false;
-                }
-                let (x, y) = self.grid().point(Spot { cell: (col, row), sub: None }, 0.5);
-                let dx = f64::from(cells) * f64::from(self.cell_w) / self.scale;
-                let rects = self.engine.code_scroll(x, y, dx);
-                self.slide(&rects)
-            }
-            Action::Editor if self.stdin => {
-                self.notify("Can't edit standard input");
-                false
-            }
-            Action::Editor => {
-                self.edit();
-                false
-            }
-            Action::Reload => self.reload_config(),
-            Action::StartLabels => {
-                if self.glide.take().is_some() {
-                    self.show();
-                }
-                let (top, height) = self.view_css();
-                self.targets = self.engine.targets(top, height);
-                if self.targets.is_empty() {
-                    self.notify("No links or buttons on screen");
-                    return false;
-                }
-                self.app.start_labels(self.targets.len());
-                self.draw_labels()
-            }
-            Action::Labels => self.draw_labels(),
-            Action::EndLabels => {
-                let rects = self.engine.set_labels(&[], 0.0, 0.0);
-                self.redraw(&rects)
-            }
-            Action::Follow(i) => {
-                let Some(&r) = self.targets.get(i) else { return false };
-                let cleared = self.select(Select::Clear);
-                self.click_at(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0) | cleared
-            }
-            Action::OpenThemes if app::toc_width(self.size.cols) == 0 => {
-                self.notify(&format!("Too narrow for the theme list. It needs {} columns", app::TOC_MIN_COLS));
-                false
-            }
-            Action::OpenThemes => {
-                let choices = config::choices();
-                let current = current_choice(&choices, self.shown.follows(), self.shown.theme());
-                let labels = choices.iter().map(|c| c.label().to_string()).collect();
-                self.theme_pick = Some((choices, self.shown.fixed()));
-                self.app.open_themes(labels, current);
-                self.refit();
-                false
-            }
-            Action::PreviewTheme => {
-                if let (Some(list), Some((choices, _))) = (&self.app.themes, &self.theme_pick) {
-                    self.shown.show(Some(choices[list.shown].theme(self.shown.is_dark())));
-                }
-                if !self.theme_stale() {
-                    self.draw_chrome();
-                } else {
-                    self.rerender_keep();
-                }
-                false
-            }
-            Action::CloseThemes => {
-                let (Some(_), Some((_, before))) = (self.app.close_themes(), self.theme_pick.take()) else { return false };
-                self.shown.show(before);
-                self.refit();
-                false
-            }
-            Action::DropThemes => {
-                if let (Some(_), Some((_, before))) = (self.app.close_themes(), self.theme_pick.take()) {
-                    self.shown.show(before);
-                }
-                false
-            }
-            Action::PickTheme => {
-                let (Some(list), Some((choices, _))) = (self.app.close_themes(), self.theme_pick.take()) else { return false };
-                let chosen = &choices[list.sel];
-                self.shown.show(Some(chosen.theme(self.shown.is_dark())));
-                let note = match config::themes_of(chosen) {
-                    Ok(themes) => {
-                        self.shown.adopt(themes);
-                        config::save(chosen).unwrap_or_else(|e| e)
-                    }
-                    Err(e) => e,
-                };
-                self.refit();
-                self.notify(&note);
-                false
-            }
-            Action::Browse => {
-                let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-                let from = if self.stdin { cwd.clone() } else { self.base() };
-                let tx = self.tx.clone();
-                let p = self.picker.get_or_insert_with(|| Picker::new(picker::scope(&from, &cwd)));
-                p.follow(&from, &cwd);
-                p.list(tx);
-                self.listing = true;
-                self.report();
-                // A drag's release would reach the list and open the file under the pointer.
-                self.drag = None;
-                self.bar_held = false;
-                self.app.toc_bar_release();
-                self.set_pointer(DEFAULT_POINTER);
-                true
-            }
-            Action::BackFile => {
-                self.back_file();
-                false
-            }
-            Action::Copy => {
-                match read_page(&self.file, self.code) {
-                    Ok(bytes) => {
-                        self.copy_text(&String::from_utf8_lossy(&bytes));
-                        self.notify(if self.code { "Copied the file" } else { "Copied the Markdown source" });
-                    }
-                    Err(why) if self.code => self.notify(&why),
-                    Err(_) => self.notify("Can't read the file"),
-                }
-                false
-            }
-        }
-    }
-
-    fn grid(&self) -> Grid {
-        Grid { col0: self.img_col, cell_w: self.cell_w, cell_h: self.cell_h, top: self.shown_px(), scale: self.scale }
-    }
-
-    fn spot(&self, x: u16, y: u16) -> Spot {
-        if !self.probe.pixel_mouse {
-            return Spot { cell: (x, y), sub: None };
-        }
-        pixel_spot((x, y), (self.cell_w, self.cell_h), (self.size.cols, self.size.rows))
-    }
-
-    fn is_double(&self, col: u16, row: u16) -> bool {
-        self.last_press.is_some_and(|(t, c, r)| t.elapsed() < DOUBLE_CLICK && (c, r) == (col, row))
-    }
-
-    fn mouse_event(&mut self, click: Click, spot: Spot) -> bool {
-        let (col, row) = spot.cell;
-        let rows = self.viewport_rows() as u16;
-        let grid = self.grid();
-        match click {
-            Click::Move if self.app.themes.is_some() && !self.app.help && !self.app.expanded && self.region(spot.cell) == Region::Sidebar => {
-                self.hover(spot);
-                let actions = self.app.theme_hover(u32::from(row) - 1);
-                self.act_all(actions)
-            }
-            Click::Move => self.hover(spot),
-            Click::Press => {
-                self.drag = None;
-                self.bar_held = false;
-                self.app.toc_bar_release();
-                let region = self.region(spot.cell);
-                if region == Region::Status {
-                    let on_click = self.app.notice.as_ref().map(|n| n.click);
-                    let back = on_click == Some(OnClick::GoBack);
-                    let hint = self.chrome().hint_at(col);
-                    if hint.is_none() && back && self.app.prompt.is_none() {
-                        let actions = self.app.back();
-                        return self.act_all(actions);
-                    }
-                    let Some(bind) = hint else {
-                        if self.app.clear_notice() {
-                            self.notice_until = None;
-                            self.draw_chrome();
-                        }
-                        return false;
-                    };
-                    if self.app.quits_bind(bind) {
-                        let armed = on_click == Some(OnClick::Quit);
-                        match self.quit_armed.filter(|_| armed).map(|t| t.elapsed()) {
-                            Some(e) if e < CLICK_AGAIN => return false,
-                            Some(_) => {}
-                            None => {
-                                self.quit_armed = Some(Instant::now());
-                                self.notify_with("Click again to quit", OnClick::Quit, NOTICE);
-                                return false;
-                            }
-                        }
-                    }
-                    if on_click == Some(OnClick::Quit) {
-                        self.app.clear_notice();
-                    }
-                    let actions = self.app.press(bind);
-                    return self.act_all(actions);
-                }
-                if self.app.themes.is_some() && region == Region::Sidebar {
-                    let actions = self.app.theme_click(u32::from(row) - 1);
-                    return self.act_all(actions);
-                }
-                if region == Region::Sidebar
-                    && let Some(actions) = self.app.toc_bar_press(self.img_col - col, u32::from(row) - 1)
-                {
-                    return self.act_all(actions);
-                }
-                if region == Region::Sidebar {
-                    let actions = self.app.toc_click(u32::from(row) - 1);
-                    return self.act_all(actions);
-                }
-                let (x, y) = grid.point(spot, 0.5);
-                if let Some(rects) = self.engine.code_grab(x, y, f64::from(self.cell_h) / self.scale / 2.0) {
-                    self.bar_held = true;
-                    self.last_press = None;
-                    self.invalidate(&rects);
-                    return !rects.is_empty();
-                }
-                let double = self.is_double(col, row);
-                self.last_press = (!double).then(|| (Instant::now(), col, row));
-                self.drag = Some(Drag { from: spot, at: spot, moved: double });
-                if double {
-                    return self.select(Select::Word(x, y));
-                }
-                false
-            }
-            Click::Drag if self.app.toc_bar_held() => {
-                let actions = self.app.toc_bar_drag(u32::from(row).saturating_sub(1));
-                self.act_all(actions)
-            }
-            Click::Release if self.app.toc_bar_held() => {
-                let actions = self.app.toc_bar_drag(u32::from(row).saturating_sub(1));
-                self.app.toc_bar_release();
-                self.act_all(actions)
-            }
-            Click::Drag if self.bar_held => {
-                let (x, y) = grid.point(spot, 0.5);
-                let rects = self.engine.code_drag(x, y);
-                self.slide(&rects)
-            }
-            Click::Release if self.bar_held => {
-                let shown = self.mouse_event(Click::Drag, spot);
-                self.bar_held = false;
-                self.engine.code_release();
-                shown
-            }
-            Click::Drag => {
-                let Some(d) = self.drag.as_mut() else { return false };
-                let cell = (col.max(self.img_col + 1), row.clamp(1, rows));
-                let at = Spot { cell, sub: spot.sub.filter(|_| cell == spot.cell) };
-                if at == d.at {
-                    return false;
-                }
-                d.at = at;
-                d.moved = true;
-                let order = |s: Spot| (s.cell.1, s.cell.0, s.sub.map_or(0.5, |(x, _)| x));
-                let forward = order(at) >= order(d.from);
-                let (ax, ay) = grid.point(d.from, if forward { 0.0 } else { 1.0 });
-                let (fx, fy) = grid.point(at, if forward { 1.0 } else { 0.0 });
-                self.select(Select::Range(ax, ay, fx, fy))
-            }
-            Click::Release => {
-                if self.drag.is_none() {
-                    return false;
-                }
-                let shown = self.mouse_event(Click::Drag, spot);
-                let Some(d) = self.drag.take() else { return false };
-                if d.moved {
-                    if config::get().copy_on_select {
-                        self.copy_selection();
-                    }
-                    return shown;
-                }
-                let cleared = self.select(Select::Clear);
-                let (x, y) = grid.point(d.from, 0.5);
-                self.click_at(x, y) | cleared
-            }
-        }
-    }
-
-    fn click_at(&mut self, x: f64, y: f64) -> bool {
-        let target = self.engine.link(x, y);
-        let link = target.as_deref().and_then(Link::of);
-        if target.is_some() && link.is_none() {
-            self.notify("Only web, mail and file links open here");
-            return false;
-        }
-        if let Some(link) = link {
-            return self.open_link(link);
-        }
-        self.press(x, y)
-    }
-
-    fn draw_labels(&mut self) -> bool {
-        let Some(l) = self.app.labels.as_ref() else { return false };
-        let shown: Vec<(Rect, String, usize)> = self.targets.iter().zip(&l.all).filter(|(_, s)| s.starts_with(&l.typed)).map(|(r, s)| (*r, s.clone(), l.typed.len())).collect();
-        let (top, height) = self.view_css();
-        let rects = self.engine.set_labels(&shown, top, height);
-        self.redraw(&rects)
-    }
-
-    /// Sends `text` to the clipboard through the desktop's copy command and through the terminal.
-    /// The OSC 52 write sits between frames, so it never splits a tile.
-    fn copy_text(&mut self, text: &str) {
-        self.tty.write(clipboard::copy(text).as_bytes());
-        self.tty.flush();
-    }
-
-    /// The terminal that opens links: XTVERSION's answer, or `LC_TERMINAL` behind a multiplexer such as herdr.
-    fn link_terminal(&self) -> String {
-        link::terminal_name(&self.probe.version, std::env::var("LC_TERMINAL").ok().as_deref())
-    }
-
-    /// iTerm2 underlines every OSC 8 link over the page, so it gets only the hovered one, underlined in the page's
-    /// background color (it takes SGR 58), which hides the dashes over plain page.
-    fn links_on_hover(&self) -> bool {
-        self.link_terminal().starts_with("iTerm2")
-    }
-
-    /// The click that opens a link in the terminal, while `open_links = "terminal"` leaves links to it.
-    fn terminal_click(&self) -> Option<String> {
-        link::by_terminal().then(|| link::open_click(&self.link_terminal())).flatten()
-    }
-
-    fn copy_selection(&mut self) {
-        let text = self.engine.selection_text();
-        if !text.is_empty() {
-            self.copy_text(&text);
-            self.notify("Copied the selection");
-        }
-    }
-
-    /// Hit-tests a move only when it reaches a new spot, and redraws only the buttons whose hover changed.
-    fn hover(&mut self, spot: Spot) -> bool {
-        if self.hover_at == Some((spot, self.shown_px())) {
-            return false;
-        }
-        self.hover_at = Some((spot, self.shown_px()));
-        let page = !(self.app.help || self.app.expanded) && self.region(spot.cell) == Region::Page;
-        if !page && !self.hover_page {
-            self.set_pointer(DEFAULT_POINTER);
-            return false;
-        }
-        self.hover_page = page;
-        if self.links_on_hover() {
-            self.relink();
-        }
-        let (x, y) = if page { self.grid().point(spot, 0.5) } else { (-1.0, -1.0) };
-        let (pointer, rects) = self.engine.hover(x, y);
-        let url = if page { self.engine.link(x, y) } else { None };
-        let url = url.map(|u| match self.terminal_click() {
-            Some(click) if matches!(Link::of(&u), Some(Link::Open(_))) => format!("{click} opens {u}"),
-            _ => u,
-        });
-        if self.app.set_link_url(url) {
-            self.draw_chrome();
-        }
-        self.set_pointer(match pointer {
-            Pointer::Text => "xterm",
-            Pointer::Hand => self.probe.hand(),
-            Pointer::Default => DEFAULT_POINTER,
-        });
-        if rects.is_empty() {
-            return false;
-        }
-        self.invalidate(&rects);
-        true
-    }
-
-    /// The page may have changed under the pointer, so the event loop hit-tests its last spot again.
-    fn stale_hover(&mut self) {
-        if let Some(h) = self.hover_at.as_mut() {
-            h.1 = u32::MAX;
-        }
-    }
-
-    fn set_pointer(&mut self, shape: &'static str) {
-        if shape != self.pointer {
-            self.pointer = shape;
-            self.tty.write(term::pointer(shape).as_bytes());
-        }
-    }
-
-    fn press(&mut self, x: f64, y: f64) -> bool {
-        let hit = self.engine.press(x, y);
-        if hit != Press::Nothing {
-            self.last_press = None;
-        }
-        self.touched |= !matches!(hit, Press::Nothing | Press::Expand(_));
-        match hit {
-            Press::Nothing => false,
-            Press::Copy { text, rects, label } => {
-                self.copy_text(&text);
-                self.notify(&format!("Copied {label}"));
-                self.copy_until = Some(Instant::now() + COPY_FEEDBACK);
-                self.invalidate(&rects);
-                true
-            }
-            Press::Expand(i) => {
-                let (top, height) = self.view_css();
-                let rects = self.engine.expand(i, top, height);
-                let shown = self.redraw(&rects);
-                self.app.set_expanded(shown);
-                shown
-            }
-            Press::Redraw(rects) => self.redraw(&rects),
-            Press::Other => {
-                self.relayout();
-                false
-            }
-        }
-    }
-
-    fn copy_due(&mut self) -> bool {
-        if self.copy_until.is_none_or(|due| Instant::now() < due) {
-            return false;
-        }
-        self.copy_until = None;
-        let rects = self.engine.reset_copy();
-        self.redraw(&rects)
-    }
-
-    fn open_link(&mut self, link: Link) -> bool {
-        match link {
-            Link::Open(url) if link::by_terminal() => {
-                self.copy_text(&url);
-                let hint = self.terminal_click().map_or_else(String::new, |c| format!(". {c} opens it"));
-                self.notify(&format!("Copied {url}{hint}"));
-                false
-            }
-            Link::Open(url) => {
-                let shown = format!("Opened {url}");
-                let tx = self.tx.clone();
-                if let Err(e) = link::open(url.clone(), move |m| drop(tx.send(Event::Notice(m)))) {
-                    self.copy_text(&url);
-                    self.notify(&format!("Copied {url}: {e}"));
-                } else {
-                    self.notify(&shown);
-                }
-                false
-            }
-            Link::File(url) => self.follow(&url),
-            // An empty `#` is the top, as in a browser.
-            Link::Anchor(id) if id.is_empty() => self.jump_to(0),
-            Link::Anchor(id) => {
-                let Some(y) = page_land_y(self.engine.anchor_y(&id), &id, &self.layout.blocks) else { return false };
-                self.jump_to(self.row_of(y))
-            }
-        }
-    }
-
-    /// Scrolls to `row` as a link does, saving the place for Backspace.
-    fn jump_to(&mut self, row: u32) -> bool {
-        let from = self.app.scroll;
-        let actions = self.app.jump(row);
-        // A jump that didn't move saved no place to go back to.
-        let moved = self.app.scroll != from;
-        let show = self.act_all(actions);
-        if moved {
-            let how = self.app.keys.hint(Cmd::Back).map_or_else(|| "A click here goes back".into(), |b| format!("{} or a click here goes back", b.name()));
-            self.notify_with(&how, OnClick::GoBack, NOTICE);
-        }
-        show
-    }
-
-    fn redraw(&mut self, rects: &[Rect]) -> bool {
-        self.invalidate(rects);
-        !rects.is_empty()
-    }
-
-    fn select(&mut self, sel: Select) -> bool {
-        let (n, all) = self.engine.select(sel);
-        if !self.cache.bands() {
-            return self.redraw(&all);
-        }
-        let (before, after) = all.split_at(n.min(all.len()));
-        let row = f64::from(self.cell_h) / self.scale;
-        let rects: Vec<Rect> = changed_rects(before, after).into_iter().map(|r| [r[0], r[1] - row, r[2], r[3] + 2.0 * row]).collect();
-        self.invalidate(&rects);
-        !rects.is_empty()
-    }
-
-    fn set_matches(&mut self, m: Vec<Vec<Rect>>) {
-        let all: Vec<Rect> = self.matches.iter().chain(&m).flatten().copied().collect();
-        self.invalidate(&all);
-        self.matches = m;
-    }
-
-    fn match_rows(&self) -> Vec<u32> {
-        self.matches.iter().filter_map(|r| r.first()).map(|r| self.row_of(r[1])).collect()
-    }
-
-    fn row_of(&self, css_y: f64) -> u32 {
-        let px = (css_y * self.scale).max(0.0) as u32;
-        px.saturating_sub(self.phase) / self.cell_h
-    }
-
-    fn viewport_rows(&self) -> u32 {
-        chrome::view_rows(self.size.rows) as u32
-    }
-
-    fn scroll_px(&self) -> u32 {
-        self.phase + self.app.scroll * self.cell_h
-    }
-
-    /// Where the view is in the content, so a new layout can come back to it. None at the top.
-    fn anchor(&self) -> Option<position::Anchor> {
-        let at_px = self.scroll_px();
-        if at_px > 0 { position::capture(&self.layout.blocks, f64::from(at_px) / self.scale) } else { None }
-    }
-
-    /// Where each Backspace row is in the content, as `anchor` takes the view's.
-    fn back_anchors(&self) -> Vec<Option<position::Anchor>> {
-        self.app.back_rows().iter().map(|&r| if r > 0 { position::capture(&self.layout.blocks, f64::from(self.phase + r * self.cell_h) / self.scale) } else { None }).collect()
-    }
-
-    fn region(&self, (col, row): (u16, u16)) -> Region {
-        if u32::from(row) > self.viewport_rows() {
-            Region::Status
-        } else if col <= self.img_col {
-            Region::Sidebar
-        } else {
-            Region::Page
-        }
-    }
-
-    fn px_of(&self, css: f64) -> u32 {
-        (css * self.scale).round() as u32
-    }
-
-    /// Scrolls the page just measured to `anchor`, else to `fallback` device px.
-    fn settle_at(&mut self, anchor: Option<position::Anchor>, fallback: u32) {
-        let px = anchor.and_then(|a| position::restore(&self.layout.blocks, a)).map_or(fallback, |y| self.px_of(y));
-        self.settle(px);
-    }
-
-    /// Puts the Backspace rows back on the same content after a new layout, with `line`
-    /// mapping an old source line to the new source.
-    fn restore_back(&mut self, anchors: &[Option<position::Anchor>], line: impl Fn(u32) -> u32) {
-        let rows = self
-            .app
-            .back_rows()
-            .iter()
-            .zip(anchors)
-            .map(|(&r, a)| {
-                a.and_then(|a| position::restore(&self.layout.blocks, position::Anchor { line: line(a.line), offset: a.offset })).map_or(r, |y| self.px_of(y).saturating_sub(self.phase) / self.cell_h)
-            })
-            .collect();
-        self.app.set_back_rows(rows);
-    }
-
-    /// Where the view is drawn: the glide's position while one runs, else `scroll_px`.
-    fn shown_px(&self) -> u32 {
-        self.glide.map_or_else(|| self.scroll_px(), |g| g.1)
-    }
-
-    fn view_px(&self) -> u32 {
-        self.viewport_rows() * self.cell_h
-    }
-
-    fn view_css(&self) -> (f64, f64) {
-        (f64::from(self.shown_px()) / self.scale, f64::from(self.view_px()) / self.scale)
-    }
-
-    fn reload_config(&mut self) -> bool {
-        let old = config::get();
-        let new = match config::reload() {
-            Ok(c) => c,
-            Err(e) => {
-                let note = format!("Kept the old config: {e}");
-                return self.note(&note);
-            }
-        };
-        let fixed = self.shown.fixed();
-        self.shown.adopt(new.themes);
-        if self.theme_pick.is_some() {
-            self.shown.show(fixed);
-        }
-        self.app.keys = new.keys.clone();
-        if old.line_numbers != new.line_numbers {
-            self.app.gutter = new.line_numbers;
-            self.engine.set_gutter(new.line_numbers);
-        }
-        if let Some(p) = self.picker.as_mut() {
-            p.configure(&old.file_list.preview, &new.file_list.preview);
-            if self.listing && old.file_list.extensions != new.file_list.extensions {
-                p.list(self.tx.clone());
-            }
-        }
-        if let Some(l) = &self.loader {
-            l.tune(self.scale, (self.cell_w, self.cell_h), self.size, self.shown);
-        }
-        if self.opened && self.listing {
-            self.page_stale = true;
-        } else if self.opened {
-            self.rerender_keep();
-        }
-        let note = new.unknown_notice().unwrap_or_else(|| "Reloaded the config".into());
-        self.note(&note)
-    }
-
-    fn note(&mut self, msg: &str) -> bool {
-        match self.picker.as_mut().filter(|_| self.listing) {
-            Some(p) => {
-                p.note = Some(msg.to_string());
-                true
-            }
-            None => {
-                self.notify(msg);
-                false
-            }
-        }
-    }
-
-    fn reload_if_changed(&mut self) {
-        let bytes = match read_page(&self.file, self.code) {
-            Ok(bytes) => bytes,
-            Err(why) if self.code && self.file.is_file() => {
-                self.app.file_found();
-                self.notify(&why);
-                return;
-            }
-            Err(_) => {
-                if self.app.file_lost() {
-                    self.draw_chrome();
-                }
-                return;
-            }
-        };
-        let was_missing = self.app.file_found();
-        if bytes == self.stamp && self.loaded {
-            if was_missing {
-                self.draw_chrome();
-            }
-            return;
-        }
-        let src = self.page_src(&bytes);
-        self.render_doc(bytes, src, true);
-        self.notify("Reloaded");
-        trace::mark("reloaded");
-    }
-
-    fn base(&mut self) -> PathBuf {
-        if !self.stdin
-            && let Some(dir) = std::fs::canonicalize(&self.file).ok().and_then(|p| p.parent().map(Path::to_path_buf))
-        {
-            self.base = dir;
-        }
-        self.base.clone()
-    }
-
-    fn live(&self) -> bool {
-        !self.stdin
-    }
-
-    fn theme_stale(&self) -> bool {
-        !std::ptr::eq(self.shown.theme(), self.theme)
-    }
-
-    fn refit(&mut self) {
-        if !self.theme_stale() && self.app.toc_cols(self.size.cols) == self.img_col {
-            self.draw_chrome();
-        } else {
-            self.rerender_keep();
-        }
-    }
-
-    fn rerender_keep(&mut self) {
-        self.rerender(self.live());
-    }
-
-    fn page_src(&self, bytes: &[u8]) -> String {
-        let text = String::from_utf8_lossy(bytes);
-        if self.code { code_page(&self.file, &text) } else { text.into_owned() }
-    }
-
-    fn rerender(&mut self, read: bool) {
-        let fresh = read.then(|| read_page(&self.file, self.code));
-        let refused = match &fresh {
-            Some(Err(why)) if self.code && self.file.is_file() => Some(why.clone()),
-            _ => None,
-        };
-        let bytes = fresh.and_then(Result::ok).unwrap_or_else(|| self.stamp.clone());
-        let src = if bytes == self.stamp { self.src.clone() } else { self.page_src(&bytes) };
-        self.render_doc(bytes, src, true);
-        if let Some(why) = refused {
-            self.notify(&why);
-        }
-    }
-
-    /// Waits for the page with a free status row.
-    fn note_unknown_keys(&mut self) {
-        let a = &self.app;
-        if !self.unknown_keys_due || self.listing || a.notice.is_some() || a.prompt.is_some() || a.help || a.expanded || a.themes.is_some() {
-            return;
-        }
-        self.unknown_keys_due = false;
-        if let Some(n) = config::get().unknown_notice() {
-            self.notify_with(&n, OnClick::Hints, UNKNOWN_KEYS_NOTICE);
-        }
-    }
-
-    fn notify(&mut self, msg: &str) {
-        self.notify_with(msg, OnClick::Hints, NOTICE);
-    }
-
-    fn notify_with(&mut self, msg: &str, click: OnClick, shown: Duration) {
-        self.app.show_notice(msg, click);
-        self.notice_until = Some(Instant::now() + shown);
-        self.draw_chrome();
-    }
-
-    /// Lays out `src` in place of the page, keeping the reading position when `keep` is set.
-    fn render_doc(&mut self, bytes: Vec<u8>, src: String, keep: bool) {
-        self.page_stale = false;
-        let code = if keep { self.engine.code_positions() } else { Vec::new() };
-        let old = std::mem::take(&mut self.src);
-        let Place { view: anchor, back, src: old_src } = match self.restore_at.take() {
-            Some(place) => place,
-            None if keep => Place { view: self.anchor(), back: self.back_anchors(), src: old },
-            None => Place { view: None, back: Vec::new(), src: old },
-        };
-        let (toc, css_width) = self.fit();
-        let base = self.base();
-        let theme = self.shown.theme();
-        self.needs_clear |= !std::ptr::eq(theme, self.theme);
-        self.theme = theme;
-        self.size_engine(css_width);
-        self.app.collapse();
-        self.touched = false;
-        self.engine.set_line_shift(u32::from(self.code));
-        self.engine.load(&src, &base, self.app.wrap, theme, config::get().callouts);
-        self.settle_scale();
-        trace::mark("page loaded");
-        if !code.is_empty() {
-            self.engine.code_restore(&code);
-        }
-        self.measure();
-        self.stamp = bytes;
-        self.loaded = true;
-        self.src = src;
-        let line = position::line_map(&old_src, &self.src);
-        let landing = self.land_on.take().and_then(|land| self.land_y(&land)).map_or(0, |y| self.px_of(y));
-        self.settle_at(anchor.map(|a| position::Anchor { line: line(a.line), offset: a.offset }), landing);
-        self.restore_back(&back, line);
-        if self.app.toc_cols(self.size.cols) != toc {
-            self.rerender_keep();
-            return;
-        }
-        self.late = (self.engine.pending_images() > 0).then(|| Instant::now() + LATE_LIMIT);
-        self.stale_hover();
-        self.show();
-    }
-
-    /// The first page lays out at a guessed scale while a thread reads the real one. A wrong
-    /// guess lays the page out again here, before anything of it is drawn.
-    fn settle_scale(&mut self) {
-        let real = screen::display_scale();
-        if real == self.display {
-            return;
-        }
-        trace::mark("scale guess was wrong");
-        self.display = real;
-        let (_, css_width) = self.fit();
-        self.engine.rescale(self.scale, css_width, self.max_css());
-        if let Some(l) = &self.loader {
-            l.tune(self.scale, (self.cell_w, self.cell_h), self.size, self.shown);
-        }
-    }
-
-    /// Takes the terminal's size in cells and, when it tells, in pixels: a font size change keeps
-    /// the cells but not their pixels, which the pixel mouse divides by. The page scale follows the
-    /// cell height, so the page zooms with the terminal's font.
-    fn take_size(&mut self) {
-        self.size = self.tty.size();
-        let early = settling(self.born, self.resize_sent.take(), Instant::now());
-        let start = zoom_start_at(self.start, self.size, self.probe.rex(), self.display > 1.0, early);
-        if !cfg!(target_os = "macos") && start != self.start {
-            screen::follow_cell(start.ypix.checked_div(start.rows).unwrap_or(0));
-            self.display = screen::display_scale();
-        }
-        self.start = start;
-        if let Some(c) = self.live_cell.filter(|&c| hc_stand_in(self.start, self.probe.cell) && c != HC_STAND_IN_CELL) {
-            self.probe.cell = Some(c);
-            self.live_cell = None;
-            self.start = self.size;
-            if !cfg!(target_os = "macos") {
-                screen::follow_cell(c.1);
-                self.display = screen::display_scale();
-            }
-        }
-        (self.cell_w, self.cell_h) = live_cell_px(self.live_cell, self.size).unwrap_or_else(|| self.probe.cell_px(self.size, self.display));
-        let base = self.probe.cell_px(self.start, self.display).1;
-        self.scale = page_scale(self.display, self.cell_h, base);
-        if trace::enabled() {
-            let s = self.size;
-            trace::mark(&format!("size {}x{} cells, {}x{} px, cell {}x{} px, probe cell {:?}, scale {}", s.cols, s.rows, s.xpix, s.ypix, self.cell_w, self.cell_h, self.probe.cell, self.scale));
-        }
-    }
-
-    /// Gives the engine the page width, and the page scale when a font zoom changed it.
-    fn size_engine(&self, css_width: f64) {
-        if self.engine.scale.get() == self.scale {
-            self.engine.resize(css_width, self.max_css());
-        } else {
-            self.engine.rescale(self.scale, css_width, self.max_css());
-        }
-    }
-
-    fn max_css(&self) -> f64 {
-        f64::from(config::get().max_width.px(self.cell_w)) / self.scale
-    }
-
-    /// Takes the terminal's size and returns the TOC width and the page width in CSS pixels.
-    fn fit(&mut self) -> (u16, f64) {
-        let before = (self.size, self.img_col);
-        self.take_size();
-        let toc = self.app.toc_cols(self.size.cols);
-        self.img_col = toc;
-        self.img_cols = self.size.cols.saturating_sub(toc).max(1);
-        // Some terminals draw the old text over the new tiles, or keep it at rows the status row left.
-        self.needs_clear |= before != (self.size, toc);
-        (toc, f64::from(u32::from(self.img_cols) * self.cell_w) / self.scale)
-    }
-
-    /// Lays the loaded page out again at the new terminal size, without a reload. Returns false
-    /// when only a reload gives the right result: the file changed, the light or dark setting changed
-    /// under a light and dark theme pair, a diagram is expanded, or a click or a selection changed the page.
-    fn resize_in_place(&mut self) -> bool {
-        if self.app.expanded || self.touched || self.theme_stale() || !self.loaded || self.engine.has_selection() {
-            return false;
-        }
-        if self.live() && read_page(&self.file, self.code).ok().is_none_or(|b| b != self.stamp) {
-            return false;
-        }
-        let anchor = self.anchor();
-        let back = self.back_anchors();
-        let (toc, css_width) = self.fit();
-        self.size_engine(css_width);
-        self.measure();
-        self.stale_hover();
-        self.settle_at(anchor, 0);
-        self.restore_back(&back, |l| l);
-        if self.app.toc_cols(self.size.cols) != toc {
-            self.rerender_keep();
-            return true;
-        }
-        self.show();
-        true
-    }
-
-    fn settle(&mut self, scroll_px: u32) {
-        self.glide = None;
-        // A layout after the first (a <details> opened, a resize) can start fetches of its own.
-        if self.late.is_none() && self.engine.pending_images() > 0 {
-            self.late = Some(Instant::now() + LATE_LIMIT);
-        }
-        self.phase = scroll_px % self.cell_h;
-        let headings: Vec<Heading> = self.layout.headings.iter().map(|(l, t, y)| Heading { level: *l, title: t.clone(), row: self.row_of(*y) }).collect();
-        self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.phase).div_ceil(self.cell_h), scroll_px / self.cell_h, &headings);
-        self.rerun_search();
-        self.retile();
-    }
-
-    fn rerun_search(&mut self) {
-        if self.app.query.is_empty() {
-            return;
-        }
-        self.matches = self.engine.search(&self.app.query, Some(self.app.current));
-        let rows = self.match_rows();
-        self.app.relocate_matches(rows);
-    }
-
-    fn measure(&mut self) {
-        if self.app.void_labels() {
-            self.targets.clear();
-            self.engine.set_labels(&[], 0.0, 0.0);
-        }
-        self.layout = self.engine.layout();
-        self.doc_px = (self.layout.height * self.scale).ceil() as u32;
-        if trace::enabled() {
-            trace::mark(&format!("page height {} px, width {} px", self.layout.height, f64::from(u32::from(self.img_cols) * self.cell_w) / self.scale));
-        }
-    }
-
-    fn tile_height(&self) -> u32 {
-        let width = u32::from(self.img_cols) * self.cell_w;
-        // One row less than fits, for the row each tile is sent with below it.
-        let rows = kitty::tile_rows(width, self.cell_h);
-        rows.saturating_sub(1).max(1) * self.cell_h
-    }
-
-    fn retile(&mut self) {
-        let mut out = String::new();
-        let total = self.phase + self.app.doc_rows.max(1) * self.cell_h + app::PADDING_ROWS * self.cell_h;
-        self.cache.retile(&mut out, self.phase, total, self.tile_height(), self.cell_h);
-        self.tty.write(out.as_bytes());
-    }
-
-    fn invalidate(&mut self, rects: &[Rect]) {
-        for r in rects {
-            self.cache.invalidate((r[1] * self.scale).floor() as u32, ((r[1] + r[3]) * self.scale).ceil() as u32);
-        }
-    }
-
-    fn view(&self) -> View {
-        let scroll_px = self.shown_px();
-        View { scroll_px, bottom: scroll_px + self.view_px(), cell_h: self.cell_h, col: self.img_col, cols: self.img_cols, width: u32::from(self.img_cols) * self.cell_w }
-    }
-
-    fn show(&mut self) {
-        // Rex gives a block opened from its CLI a stand-in size until a window shows it, then stretches the images
-        // placed by then over the same cells. The page waits for the real size, and the loading skeleton stays.
-        if self.probe.rex() && self.size.unknown(true) && !self.listing && !self.app.help {
-            return;
-        }
-        let t0 = Instant::now();
-        // A glide that ended before its first frame (a later key, a resize, a re-layout) leaves its path unused.
-        let mut keep = std::mem::take(&mut self.path);
-        if self.glide.is_none() {
-            keep.clear();
-        }
-        let v = self.view();
-        if v.scroll_px != self.drawn {
-            self.hold_links();
-        }
-        self.drawn = v.scroll_px;
-        let vis = self.cache.visible(&v);
-        let mut frees = String::new();
-        if self.probe.sync {
-            frees.push_str(term::SYNC_BEGIN);
-        }
-        let title = window_title(self.title_saved.as_deref(), &config::get().window_title, self.listing, &self.name);
-        if let Some(title) = title.filter(|t| self.titled != *t) {
-            frees.push_str(&term::title(&title));
-            self.titled = title;
-        }
-        let loader = self.loader.take();
-        if loader.is_some() {
-            frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
-            self.linked.clear();
-        }
-        let todo = if self.app.help { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
-        self.cache.free_stale(&mut frees);
-        if self.app.help {
-            drop(loader);
-            let mut out = frees;
-            self.cache.free_all(&mut out);
-            self.draw_links(&mut out, false);
-            self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows, &self.app.keys));
-            chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette, &self.app.keys);
-            self.needs_clear = true;
-            self.chrome().draw(&mut out);
-            if self.probe.sync {
-                out.push_str(term::SYNC_END);
-            }
-            self.tty.write(out.as_bytes());
-            self.tty.flush();
-            return;
-        }
-        if self.listing
-            && let Some(p) = self.picker.as_mut()
-        {
-            let mut out = frees;
-            self.cache.free_all(&mut out);
-            Self::unlink_all(&mut out, &mut self.linked);
-            let t = Instant::now();
-            p.draw(&mut out, self.size.cols, self.size.rows, std::time::SystemTime::now(), &self.shown.theme().palette);
-            self.place_preview(&mut out);
-            trace::log(format_args!("list drawn took={:.2}ms bytes={}", t.elapsed().as_secs_f64() * 1e3, out.len()));
-            self.needs_clear = true;
-            if self.probe.sync {
-                out.push_str(term::SYNC_END);
-            }
-            self.tty.write(out.as_bytes());
-            self.tty.flush();
-            return;
-        }
-        if std::mem::take(&mut self.needs_clear) {
-            frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
-            self.linked.clear();
-        }
-        let mut snap = snapper(&self.engine, self.scale);
-        let first = !keep.is_empty();
-        keep.extend(&vis);
-        let mut b = Batch { keep: &keep, scroll_px: v.scroll_px, snap: &mut snap, bytes: Vec::new(), cmds: frees };
-        for &i in &keep {
-            if !self.cache.is_resident(i) {
-                self.cache.upload(i, &mut b);
-            }
-        }
-        for (i, top, height) in todo {
-            if self.cache.is_resident(i) {
-                self.cache.upload_band(i, top, height, &mut b);
-            }
-        }
-        let (frees, bytes) = (b.cmds, b.bytes);
-        drop(snap);
-        if let Some(l) = loader {
-            l.finish();
-        }
-        self.tty.write(frees.as_bytes());
-        self.tty.write(&bytes);
-        let mut out = String::new();
-        self.cache.place(&vis, &v, &mut out);
-        self.draw_links(&mut out, true);
-        self.chrome().draw(&mut out);
-        if self.probe.sync {
-            out.push_str(term::SYNC_END);
-        }
-        self.tty.write(out.as_bytes());
-        self.tty.flush();
-        // The glide's clock starts once the tiles it passes over are sent, so a slow send doesn't eat into it.
-        if first && let Some((g, _)) = &mut self.glide {
-            g.restart(Instant::now());
-        }
-        if trace::enabled() {
-            let y = self.view_css().0;
-            let held = self.cache.held();
-            let top = position::top_text(&self.layout.blocks, &self.layout.texts, y);
-            trace::log(format_args!(
-                "view px={} took={:.2} scroll={} phase={} placed={:?} resident={} held={held} scale={} cell={}x{} rows={} doc={} top={top}",
-                v.scroll_px,
-                t0.elapsed().as_secs_f64() * 1000.0,
-                self.app.scroll,
-                self.phase,
-                self.cache.placed(),
-                self.cache.resident(),
-                self.scale,
-                self.cell_w,
-                self.cell_h,
-                self.viewport_rows(),
-                self.doc_px
-            ));
-            if let Some(path) = std::env::var_os("MDDOG_DUMP_VIEW") {
-                self.dump_view(Path::new(&path));
-            }
-        }
-    }
-
-    /// Writes the OSC 8 cells under the links in view, with `open_links = "terminal"`, and takes back the last frame's.
-    fn draw_links(&mut self, out: &mut String, page: bool) {
-        let next = if page && link::by_terminal() && !self.app.expanded && self.links_due.is_none() {
-            let (top, height) = self.view_css();
-            let cells = link_cells(&self.engine.link_boxes(top, height), &self.grid(), self.img_cols, self.viewport_rows() as u16);
-            if self.links_on_hover() { pointed(cells, self.hover_at.filter(|_| self.hover_page).map(|(s, _)| s.cell)) } else { cells }
-        } else {
-            vec![]
-        };
-        if next == self.linked {
-            return;
-        }
-        out.push_str(&self.theme.palette.reset());
-        Self::unlink_all(out, &mut self.linked);
-        if self.links_on_hover() && !next.is_empty() {
-            out.push_str(&crate::theme::underline(self.theme.palette.bg));
-        }
-        for c in &next {
-            term::hyperlink(out, (c.row, c.col), c.n, c.id as usize, &c.url);
-        }
-        self.linked = next;
-    }
-
-    /// The page moves, so frames write no link cells until it has rested for `LINK_REST`.
-    fn hold_links(&mut self) {
-        if link::by_terminal() {
-            self.links_due = Some(Instant::now() + LINK_REST);
-        }
-    }
-
-    /// Redraws a wide block that scrolled sideways, holding back its moving links as a vertical scroll does.
-    fn slide(&mut self, rects: &[Rect]) -> bool {
-        if !rects.is_empty() {
-            self.hold_links();
-        }
-        self.redraw(rects)
-    }
-
-    /// Writes the link cells that frames left out while the page moved, once it rests.
-    fn relink(&mut self) {
-        if self.app.help || self.listing || self.loader.is_some() {
-            return;
-        }
-        let mut out = String::new();
-        self.draw_links(&mut out, true);
-        if out.is_empty() {
-            return;
-        }
-        out.insert_str(0, "\x1b7");
-        out.push_str("\x1b8");
-        if self.probe.sync {
-            out.insert_str(0, term::SYNC_BEGIN);
-            out.push_str(term::SYNC_END);
-        }
-        self.tty.write(out.as_bytes());
-        self.tty.flush();
-    }
-
-    fn unlink_all(out: &mut String, linked: &mut Vec<LinkCell>) {
-        for c in linked.drain(..) {
-            term::unlink(out, (c.row, c.col), c.n);
-        }
-    }
-
-    fn dump_view(&self, path: &Path) {
-        let (y, h) = self.view_css();
-        if let Some(png) = self.engine.snapshot(y, h, self.scale, |n| Some(vec![0; n])).and_then(|b| kitty::png(b.width, b.height, &b.rgba)) {
-            let _ = std::fs::write(path, png);
-        }
-    }
-
-    fn chrome(&self) -> Chrome<'_> {
-        Chrome { app: &self.app, name: &self.name, cols: self.size.cols, rows: self.size.rows, img_col: self.img_col, palette: self.theme.palette }
-    }
-
-    fn draw_chrome(&mut self) {
-        if self.listing {
-            return;
-        }
-        let mut out = String::new();
-        self.chrome().draw(&mut out);
-        self.tty.write(out.as_bytes());
-        self.tty.flush();
-    }
-
-    /// Glides from where the view is drawn to `scroll_px`, or jumps there when the terminal can't
-    /// draw a frame at once (no mode 2026), or the tiles along the way don't fit in the storage limit together.
-    fn start_glide(&mut self) {
-        let to = self.scroll_px();
-        // A jump during a glide adds to it, so the screen it may cover grows by what that glide had left.
-        let left = self.glide.take().map_or(0, |(g, _)| g.to().abs_diff(self.drawn));
-        if !self.probe.sync || self.drawn == to {
-            return;
-        }
-        let now = Instant::now();
-        let pace = app::Pace::for_jump(self.last_jump.replace(now), now, app::GLIDE_PER_PAGE, self.view_px());
-        let g = app::Glide::new(self.drawn, to, self.view_px() + left, pace, now);
-        let (lo, hi) = (g.from().min(to), g.from().max(to));
-        let path = View { scroll_px: lo, bottom: hi + self.view_px() + self.cell_h, ..self.view() };
-        let need = self.cache.visible(&path);
-        if !self.cache.fits(&need, path.width) {
-            return;
-        }
-        self.path = need;
-        self.glide = Some((g, g.from()));
-    }
-
-    /// Sends the tiles `todo` now, keeping `keep` from eviction.
-    fn send_tiles(&mut self, todo: &[usize], keep: &[usize], scroll_px: u32) {
-        let mut snap = snapper(&self.engine, self.scale);
-        let mut b = Batch { keep, scroll_px, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
-        let mut sent = false;
-        for &i in todo {
-            sent |= self.cache.upload(i, &mut b);
-        }
-        if sent {
-            self.tty.write(b.cmds.as_bytes());
-            self.tty.write(&b.bytes);
-            self.tty.flush();
+            Event::Key(k) => self.s.key(k),
         }
     }
 
     fn tick(&mut self) {
-        if let Some((g, last)) = self.glide {
-            if self.app.help || self.listing {
-                self.glide = None;
-            } else {
-                let (px, done) = g.at(Instant::now());
-                // The eased position reaches `to` a frame or two before the clock runs out, so the glide ends there.
-                let done = done || px == g.to();
-                self.glide = (!done).then_some((g, px));
-                // Near the end the eased position rounds to the same pixel for a few frames.
-                if px != last || done {
-                    self.show();
-                }
-            }
-        }
-        if self.last_event.elapsed() >= FOLD_IDLE && self.cache.has_bands() {
-            self.cache.fold();
-            self.show();
-        }
+        self.s.tick();
+        self.flush();
         // Nothing else wakes the list when the selected file is saved.
         if self.listing
             && let Some(pk) = &self.preview
@@ -2210,62 +773,22 @@ impl Viewer {
         }
         let due = self.resize.due(Instant::now());
         let cell_moved = due && std::mem::take(&mut self.cell_moved);
-        if due && !cell_moved && self.tty.size() == self.size {
-            self.resize_sent = None;
+        if due && !cell_moved && self.tty.size() == self.s.size() {
+            self.s.screen.resize_sent = None;
         }
-        if due && (cell_moved || self.tty.size() != self.size) {
+        if due && (cell_moved || self.tty.size() != self.s.size()) {
             trace::mark("resize");
             if !self.opened {
-                self.take_size();
+                self.s.measure_screen();
                 self.show();
-            } else if !self.resize_in_place() {
-                self.rerender_keep();
+            } else if !self.s.resize_in_place() {
+                self.s.rerender_keep();
             }
+            self.flush();
             self.ask_scheme();
         }
-        if self.app.themes.is_some() && app::toc_width(self.size.cols) == 0 {
-            self.act(Action::CloseThemes);
-            self.notify(&format!("Too narrow for the theme list. It needs {} columns", app::TOC_MIN_COLS));
-        }
-        let (poll, late) = image_wait(self.late, self.engine.pending_images(), Instant::now());
-        if poll {
-            // Each engine relayout gets a measure here before the next tile goes out, so tiles and offsets agree.
-            if self.engine.take_images() {
-                self.relayout();
-            }
-            self.late = late;
-            if late.is_some() {
-                return;
-            }
-        }
-        if let Some(i) = self.prefetch_target() {
-            let v = self.view();
-            let vis = self.cache.visible(&v);
-            self.send_tiles(&[i], &vis, v.scroll_px);
-        }
-    }
-
-    fn prefetch_target(&self) -> Option<usize> {
-        if self.app.help || self.listing || self.glide.is_some() {
-            return None;
-        }
-        self.cache.prefetch(self.scroll_px(), u32::from(self.img_cols) * self.cell_w)
-    }
-
-    fn relayout(&mut self) {
-        let scroll_px = self.scroll_px();
-        let anchor = self.anchor();
-        let back = self.back_anchors();
-        // The expanded diagram's box was measured on the old page.
-        if self.app.collapse() {
-            self.engine.collapse();
-        }
-        self.measure();
-        self.stale_hover();
-        self.settle_at(anchor, scroll_px);
-        self.restore_back(&back, |l| l);
-        self.show();
-        trace::mark("late content settled");
+        self.s.tick_page();
+        self.flush();
     }
 
     fn ask_scheme(&mut self) {
@@ -2277,8 +800,9 @@ impl Viewer {
         self.paused.store(true, Ordering::SeqCst);
         // Past one input poll, the input thread has seen `paused` and leaves the editor's keys alone.
         std::thread::sleep(INPUT_POLL + Duration::from_millis(10));
+        self.s.free_all();
+        self.flush();
         let mut out = String::new();
-        self.cache.free_all(&mut out);
         // Leaving sends ESC[2J, which deletes the previews in Rex while they look held.
         if let Some(pk) = self.preview.as_mut() {
             pk.free_all(&mut out);
@@ -2287,8 +811,7 @@ impl Viewer {
         self.tty.write(term::leave(self.title_saved.is_some()).as_bytes());
         self.tty.flush();
         self.tty.restore();
-        self.pointer = DEFAULT_POINTER;
-        self.stale_hover();
+        self.s.pointer_reset();
     }
 
     fn enter_screen(&mut self, read: bool) {
@@ -2302,27 +825,29 @@ impl Viewer {
             let _ = self.tx.send(e);
         }
         self.paused.store(false, Ordering::SeqCst);
-        self.needs_clear = true;
+        self.s.clear_next();
         if self.opened {
-            self.rerender(read);
+            self.s.rerender(read);
         } else {
-            self.take_size();
-            self.show();
+            self.s.measure_screen();
+            self.s.show();
         }
+        self.flush();
     }
 
     fn edit(&mut self) {
-        let before = self.stamp.clone();
+        let before = self.s.stamp().to_vec();
         self.leave_screen();
         trace::mark("editor start");
-        let result = editor::run(&self.file);
+        let result = editor::run(self.s.file());
         trace::mark("editor exit");
         self.enter_screen(true);
         match result {
-            Err(e) => self.notify(&e),
-            Ok(()) if self.stamp != before && self.loaded => self.notify("Reloaded"),
+            Err(e) => self.s.notify(&e),
+            Ok(()) if self.s.stamp() != before && self.s.loaded() => self.s.notify("Reloaded"),
             Ok(()) => {}
         }
+        self.flush();
         trace::mark("editor reload");
     }
 
@@ -2330,7 +855,7 @@ impl Viewer {
         self.leave_screen();
         // SAFETY: kill takes plain integers; pid 0 sends SIGTSTP to this process group.
         unsafe { libc::kill(0, libc::SIGTSTP) };
-        let live = self.live();
+        let live = !self.s.stdin();
         self.enter_screen(live);
         self.report();
     }
@@ -2342,7 +867,7 @@ impl Viewer {
         let target = if self.listing {
             self.picker.as_ref().and_then(|p| resume::path(&p.root)).filter(|p| p.is_dir())
         } else if self.opened {
-            let page = if self.code { self.history.iter().rev().find(|v| !v.code).map(|v| (&v.file, v.stdin)) } else { Some((&self.file, self.stdin)) };
+            let page = if self.s.code() { self.history.iter().rev().find(|v| !v.code).map(|v| (v.file.as_path(), v.stdin)) } else { Some((self.s.file(), self.s.stdin())) };
             page.filter(|&(_, stdin)| !stdin).and_then(|(file, _)| resume::path(file)).filter(|p| p.is_file())
         } else {
             None
@@ -2376,6 +901,20 @@ impl Viewer {
         self.quit = true;
     }
 
+    /// Shows the file list over the page.
+    fn browse(&mut self) {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let from = if self.s.stdin() { cwd.clone() } else { self.s.base() };
+        let tx = self.tx.clone();
+        let p = self.picker.get_or_insert_with(|| Picker::new(picker::scope(&from, &cwd)));
+        p.follow(&from, &cwd);
+        p.list(tx);
+        self.listing = true;
+        self.s.set_listing(true);
+        self.report();
+        self.show();
+    }
+
     fn pick(&mut self, path: PathBuf) {
         match std::fs::read(&path) {
             Ok(bytes) => self.open(path, bytes, None, false),
@@ -2388,54 +927,24 @@ impl Viewer {
         }
     }
 
-    /// Follows a link to a local file: Markdown as a page, other text as code. Nothing local goes to the system's `open`.
-    /// A link to the page shown jumps within it, as a `#` link does. Returns whether to show.
-    fn follow(&mut self, url: &str) -> bool {
-        let (path, land, code) = match link::follow(url, &self.base) {
-            link::Follow::Refuse(why) => {
-                self.notify(&why);
-                return false;
-            }
-            link::Follow::Show(path, heading) => (path, heading.map(Land::Heading), false),
-            link::Follow::Code(path, line) => (path, line.map(Land::Line), true),
-        };
-        if !self.stdin && self.code == code && std::fs::canonicalize(&self.file).is_ok_and(|f| f == path) {
-            // At the heading or line, else the top, as opening the file would land.
-            let y = land.and_then(|l| self.land_y(&l)).unwrap_or(0.0);
-            return self.jump_to(self.row_of(y));
-        }
-        match read_page(&path, code) {
-            Ok(bytes) => self.open(path, bytes, land, code),
-            Err(why) => self.notify(&why),
-        }
-        false
-    }
-
-    fn land_y(&self, land: &Land) -> Option<f64> {
-        match land {
-            Land::Heading(id) => page_land_y(self.engine.anchor_y(id), id, &self.layout.blocks),
-            Land::Line(n) => self.engine.code_line_y(0, *n),
-        }
-    }
-
-    /// Shows `bytes`, read from `path`, at the top or at the heading with id `heading`. The file shown before goes on
-    /// the Back history.
+    /// Shows `bytes`, read from `path`, at the top or at `land`. The file shown before goes on the Back history.
     fn open(&mut self, path: PathBuf, bytes: Vec<u8>, land: Option<Land>, code: bool) {
-        let place = Place { view: self.anchor(), back: self.back_anchors(), src: self.src.clone() };
-        let mut old = self.replace_app(App::default());
+        let place = self.s.place();
+        let mut old = self.s.replace_app(App::default());
         // Its timer runs on, so coming back would show it with none.
         old.clear_notice();
         if self.opened {
-            let visit = Visit { file: std::mem::take(&mut self.file), stdin: self.stdin, code: self.code, name: std::mem::take(&mut self.name), app: old, place };
+            let visit = Visit { file: self.s.file().to_path_buf(), stdin: self.s.stdin(), code: self.s.code(), name: self.s.name().to_string(), app: old, place };
             self.history.push(visit);
             if self.history.len() > app::HISTORY {
                 self.history.remove(0);
             }
         }
-        self.app.set_back_file(!self.history.is_empty());
+        let back = !self.history.is_empty();
+        self.s.app_mut().set_back_file(back);
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         self.start_loader(&name);
-        self.land_on = land;
+        self.s.land_on(land);
         self.switch(path, false, code, name, bytes, None);
     }
 
@@ -2443,37 +952,31 @@ impl Viewer {
         let Some(v) = self.history.pop() else { return };
         let Ok(bytes) = read_page(&v.file, v.code) else {
             // Drop it, so the next Backspace reaches the files before it.
-            self.app.set_back_file(!self.history.is_empty());
-            self.notify(&format!("Can't read {}, so it was removed from the Back list", v.name));
+            let back = !self.history.is_empty();
+            self.s.app_mut().set_back_file(back);
+            self.s.notify(&format!("Can't read {}, so it was removed from the Back list", v.name));
+            self.flush();
             return;
         };
-        self.replace_app(v.app);
-        self.app.set_back_file(!self.history.is_empty());
+        self.s.replace_app(v.app);
+        let back = !self.history.is_empty();
+        self.s.app_mut().set_back_file(back);
         self.start_loader(&v.name);
         self.switch(v.file, v.stdin, v.code, v.name, bytes, Some(v.place));
     }
 
-    /// Puts `next` in place of the page's state, keeping the settings that hold across files. Returns the old state.
-    fn replace_app(&mut self, next: App) -> App {
-        self.app.replace(next)
-    }
-
-    /// Draws a skeleton over the screen if the next page is slow to show. `show` takes it down.
+    /// Draws a skeleton over the screen if the next page is slow to show. The next frame takes it down.
     fn start_loader(&mut self, name: &str) {
-        let l = Loader::start(self.tty.fd, name, self.shown);
-        l.tune(self.scale, (self.cell_w, self.cell_h), self.size, self.shown);
+        let shown = self.s.shown();
+        let l = Loader::start(self.tty.fd, name, shown);
+        let g = self.s.geometry();
+        l.tune(g.scale, g.cell, g.size, shown);
         self.loader = Some(l);
+        self.s.set_loading();
     }
 
     fn switch(&mut self, file: PathBuf, stdin: bool, code: bool, name: String, bytes: Vec<u8>, at: Option<Place>) {
-        self.base = crate::render::images::base_dir(&file, stdin);
-        (self.file, self.stdin, self.code, self.name) = (file, stdin, code, name);
-        self.matches.clear();
-        self.late = None;
-        self.loaded = false;
-        self.src.clear();
-        self.stamp.clear();
-        self.restore_at = at;
+        self.s.set_file(file, stdin, code, name, at);
         if let Some(p) = &self.picker {
             p.halt();
         }
@@ -2481,19 +984,33 @@ impl Viewer {
         self.end_preview();
         self.opened = true;
         self.report();
-        let src = self.page_src(&bytes);
-        self.render_doc(bytes, src, false);
+        self.s.open_page(bytes);
+        self.flush();
         self.watch();
         trace::mark("file opened");
     }
 
+    /// Draws the file list and its preview, in place of the page.
+    fn draw_list(&mut self) {
+        let Some(p) = self.picker.as_mut() else { return };
+        let size = self.s.size();
+        let mut out = String::new();
+        let t = Instant::now();
+        p.draw(&mut out, size.cols, size.rows, std::time::SystemTime::now(), &self.s.shown().theme().palette);
+        self.place_preview(&mut out);
+        trace::log(format_args!("list drawn took={:.2}ms bytes={}", t.elapsed().as_secs_f64() * 1e3, out.len()));
+        self.pending.extend_from_slice(out.as_bytes());
+    }
+
     fn preview_keys(&self) -> Option<(Area, Vec<preview::Key>)> {
         let p = self.picker.as_ref()?;
-        let area = p.split(self.size.cols, self.size.rows).preview?;
-        let th = self.shown.theme();
+        let size = self.s.size();
+        let area = p.split(size.cols, size.rows).preview?;
+        let th = self.s.shown().theme();
+        let (cell_w, cell_h) = self.s.geometry().cell;
         // The scan's time is stale once a file is saved, or deleted, while the list is up.
         let mtime = |path: &Path, _| std::fs::metadata(path).and_then(|m| m.modified()).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-        Some((area, p.around().into_iter().map(|(path, m)| preview::key(path, mtime(path, m), area, self.cell_w, self.cell_h, th)).collect()))
+        Some((area, p.around().into_iter().map(|(path, m)| preview::key(path, mtime(path, m), area, cell_w, cell_h, th)).collect()))
     }
 
     /// Puts the cursor back on the filter after.
@@ -2503,7 +1020,7 @@ impl Viewer {
             Some((area, keys)) => {
                 let first = 500_000_000 + (std::process::id() % 1000) * 100_000;
                 let pk = self.preview.get_or_insert_with(|| Preview::new(self.tx.clone(), self.probe.medium(), self.probe.storage_limit(), first, !self.probe.iterm2()));
-                let job = (self.scale, self.shown.theme(), config::font_smoothing(), self.probe.display_p3());
+                let job = (self.s.geometry().scale, self.s.shown().theme(), config::font_smoothing(), self.probe.display_p3());
                 pk.want(keys.clone(), job, out, Instant::now());
                 pk.place(keys.first(), area, out);
                 let shown = pk.shown().map(|k| k.path.clone());
@@ -2528,7 +1045,7 @@ impl Viewer {
         if text.is_empty() || area.row == 0 {
             return;
         }
-        let pal = &self.shown.theme().palette;
+        let pal = &self.s.shown().theme().palette;
         out.push_str(&format!("\x1b[{};{}H{}{text}{}", area.row, area.col + 3, crate::theme::fg(pal.fg_muted), pal.reset()));
     }
 
@@ -2559,8 +1076,14 @@ impl Viewer {
 
     fn shutdown(&mut self) {
         self.loader = None;
+        self.send();
+        self.s.free_all();
+        for o in self.s.take_out() {
+            if let Out::Kitty(b) = o {
+                self.tty.write(&b);
+            }
+        }
         let mut out = String::new();
-        self.cache.free_all(&mut out);
         if let Some(pk) = self.preview.as_mut() {
             pk.free_all(&mut out);
         }
@@ -2572,19 +1095,9 @@ impl Viewer {
     }
 }
 
-fn changed_rects(before: &[Rect], after: &[Rect]) -> Vec<Rect> {
-    let mut rest = after.to_vec();
-    let mut out = Vec::new();
-    for r in before {
-        match rest.iter().position(|x| x == r) {
-            Some(k) => {
-                rest.remove(k);
-            }
-            None => out.push(*r),
-        }
-    }
-    out.extend(rest);
-    out
+fn window_title(saved: Option<&str>, now: &str, listing: bool, name: &str) -> Option<String> {
+    let template = saved.map(|s| if now.is_empty() { s } else { now })?;
+    Some(if listing { "mddog".to_string() } else { template.replace("{file}", name) })
 }
 
 fn input_loop(fd: i32, tx: Sender<Event>, paused: Arc<AtomicBool>, first: Vec<u8>) {
@@ -2622,63 +1135,9 @@ fn input_loop(fd: i32, tx: Sender<Event>, paused: Arc<AtomicBool>, first: Vec<u8
     }
 }
 
-/// Whether `tick` takes arrived remote images, and until when the page still waits on them. Taking goes on while
-/// any fetch is pending, since a slow host can answer after `LATE_LIMIT`. The wait only keeps the tick fast and
-/// holds back prefetch.
-fn image_wait(late: Option<Instant>, pending: usize, now: Instant) -> (bool, Option<Instant>) {
-    (late.is_some() || pending > 0, late.filter(|&until| pending > 0 && now <= until))
-}
-
-fn window_title(saved: Option<&str>, now: &str, listing: bool, name: &str) -> Option<String> {
-    let template = saved.map(|s| if now.is_empty() { s } else { now })?;
-    Some(if listing { "mddog".to_string() } else { template.replace("{file}", name) })
-}
-
-fn current_choice(choices: &[config::Choice], follows: bool, now: &'static Theme) -> usize {
-    choices
-        .iter()
-        .position(|c| match c {
-            config::Choice::Follow { .. } => follows,
-            config::Choice::Theme { theme, .. } => !follows && std::ptr::eq(*theme, now),
-        })
-        .unwrap_or(0)
-}
-
-fn page_land_y(heading: Option<f64>, id: &str, blocks: &[crate::render::engine::Block]) -> Option<f64> {
-    heading.or_else(|| position::restore(blocks, position::Anchor { line: link::line(id)?, offset: 0.0 }))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_code_file_becomes_one_fenced_block_that_no_line_can_close() {
-        let p = |f: &str| Path::new(f).to_path_buf();
-        assert_eq!(code_page(&p("src/app.TS"), "let a = 1\n"), "```ts\nlet a = 1\n```\n");
-        assert_eq!(code_page(&p("Makefile"), "all:"), "```makefile\nall:\n```\n");
-        assert_eq!(code_page(&p(".envrc"), ""), "```.envrc\n```\n");
-        assert_eq!(code_page(&p("a`b c"), "x\n"), "```abc\nx\n```\n");
-        assert_eq!(code_page(&p("doc.md.txt"), "```js\nx\n```\n````\n"), "`````txt\n```js\nx\n```\n````\n`````\n");
-        let doc = crate::render::doc::parse(&code_page(&p("a.txt"), "```\n# not a heading\n````\n"));
-        assert_eq!(doc.blocks.len(), 1, "the file's own fences ended the block");
-        for name in ["flow.mermaid", "f.MATH", "mermaid", "math"] {
-            let doc = crate::render::doc::parse(&code_page(&p(name), "graph TD\n"));
-            assert!(matches!(doc.blocks[..], [crate::render::doc::Block::Code { .. }]), "{name} didn't show as code");
-        }
-    }
-
-    #[test]
-    fn a_line_fragment_lands_a_page_on_the_block_that_holds_the_line() {
-        let block = |start, end, top| crate::render::engine::Block { start, end, top, height: 20.0 };
-        let blocks = [block(1, 1, 0.0), block(3, 120, 40.0), block(181, 181, 900.0), block(183, 300, 940.0)];
-        assert_eq!(page_land_y(None, "L200", &blocks), Some(940.0));
-        assert_eq!(page_land_y(None, "L181-L192", &blocks), Some(900.0));
-        assert_eq!(page_land_y(None, "L182", &blocks), Some(940.0));
-        assert_eq!(page_land_y(Some(12.0), "L40", &blocks), Some(12.0));
-        assert_eq!(page_land_y(None, "setup", &blocks), None);
-        assert_eq!(page_land_y(None, "L0", &blocks), None);
-    }
 
     #[test]
     fn the_title_keeps_its_startup_setting_and_takes_a_new_template() {
@@ -2686,30 +1145,6 @@ mod tests {
         assert_eq!(window_title(Some("{file}"), "{file} - mdd", false, "a.md").as_deref(), Some("a.md - mdd"));
         assert_eq!(window_title(Some("{file} - mdd"), "", false, "b.md").as_deref(), Some("b.md - mdd"));
         assert_eq!(window_title(Some("{file}"), "", true, "b.md").as_deref(), Some("mddog"));
-    }
-
-    #[test]
-    fn opens_on_the_theme_in_use() {
-        let theme = |n: &str| crate::theme::builtin(n).unwrap();
-        let (light, dark) = (theme("github-light"), theme("github-dark"));
-        let follow = config::Choice::Follow { value: "light:github-light,dark:github-dark".into(), light, dark };
-        let pick = |n: &str| config::Choice::Theme { value: n.into(), theme: theme(n) };
-        let all = vec![follow, pick("github-light"), pick("github-dark")];
-        assert_eq!(current_choice(&all, true, dark), 0);
-        assert_eq!(current_choice(&all, false, dark), 2);
-        assert_eq!(current_choice(&all[1..], false, dark), 1);
-    }
-
-    #[test]
-    fn images_after_the_late_limit_still_arrive() {
-        let now = Instant::now();
-        let past = now - Duration::from_secs(1);
-        // An image still loading past the limit is still taken, though the page no longer waits on it.
-        assert_eq!(image_wait(Some(past), 1, now), (true, None));
-        assert_eq!(image_wait(None, 1, now), (true, None));
-        assert_eq!(image_wait(Some(now + LATE_LIMIT), 2, now), (true, Some(now + LATE_LIMIT)));
-        assert_eq!(image_wait(Some(now + LATE_LIMIT), 0, now), (true, None));
-        assert_eq!(image_wait(None, 0, now), (false, None));
     }
 
     #[test]
@@ -2776,66 +1211,5 @@ mod tests {
         assert_eq!(zoom_start_at(one_x, two_x, false, true, true), two_x);
         // Later, it's a font zoom: WezTerm keeps the grid and grows the window.
         assert_eq!(zoom_start_at(one_x, two_x, false, true, false), one_x);
-    }
-
-    #[test]
-    fn web_and_mail_links_map_to_the_cells_under_them() {
-        let g = Grid { col0: 4, cell_w: 10, cell_h: 20, top: 40, scale: 2.0 };
-        let url = |u: &str| u.to_string();
-        let boxes = vec![
-            ([10.0, 30.0, 12.0, 10.0], 1, url("https://a.test")),
-            ([0.0, 45.0, 30.0, 15.0], 2, url("mailto:b@c.test")),
-            ([0.0, 30.0, 10.0, 10.0], 3, url("#top")),
-            ([0.0, 30.0, 10.0, 10.0], 4, url("notes.md")),
-            ([40.0, 30.0, 30.0, 10.0], 5, url("https://edge.test")),
-            ([90.0, 30.0, 40.0, 10.0], 6, url("https://past.test")),
-        ];
-        let cell = |row, col, n, id, u: &str| LinkCell { row, col, n, id, url: url(u) };
-        assert_eq!(link_cells(&boxes, &g, 10, 3), [cell(2, 7, 2, 1, "https://a.test"), cell(3, 5, 6, 2, "mailto:b@c.test"), cell(2, 13, 2, 5, "https://edge.test")]);
-        let stacked = vec![([0.0, 28.0, 10.0, 10.0], 7, url("https://one.test")), ([0.0, 38.0, 10.0, 10.0], 8, url("https://two.test")), ([0.0, 49.0, 10.0, 2.0], 9, url("https://thin.test"))];
-        assert_eq!(link_cells(&stacked, &g, 10, 5), [cell(2, 5, 2, 7, "https://one.test"), cell(3, 5, 2, 8, "https://two.test"), cell(4, 5, 2, 9, "https://thin.test")]);
-    }
-
-    #[test]
-    fn only_the_link_under_the_pointer_is_kept() {
-        let cell = |row, col, n, id| LinkCell { row, col, n, id, url: format!("https://{id}.test") };
-        let cells = vec![cell(2, 5, 6, 1), cell(3, 1, 4, 1), cell(2, 12, 3, 2)];
-        assert_eq!(pointed(cells.clone(), Some((10, 2))), [cell(2, 5, 6, 1), cell(3, 1, 4, 1)]);
-        assert_eq!(pointed(cells.clone(), Some((12, 2))), [cell(2, 12, 3, 2)]);
-        assert_eq!(pointed(cells.clone(), Some((11, 2))), []);
-        assert_eq!(pointed(cells, None), []);
-    }
-
-    #[test]
-    fn maps_cells_to_page_points() {
-        let g = Grid { col0: 30, cell_w: 20, cell_h: 40, top: 100, scale: 2.0 };
-        let at = |col, row| Spot { cell: (col, row), sub: None };
-        assert_eq!(g.point(at(31, 1), 0.0), (0.0, 60.0));
-        assert_eq!(g.point(at(33, 3), 0.5), (25.0, 100.0));
-        assert_eq!(g.point(at(33, 3), 1.0), (30.0, 100.0));
-        assert_eq!(g.point(at(5, 1), 0.0), (0.0, 60.0));
-    }
-
-    #[test]
-    fn pixel_reports_map_to_cells() {
-        assert_eq!(pixel_spot((50, 95), (20, 40), (80, 24)), Spot { cell: (3, 3), sub: Some((0.5, 0.375)) });
-        assert_eq!(pixel_spot((1600, 10), (20, 40), (80, 24)), Spot { cell: (80, 1), sub: None });
-        assert_eq!(pixel_spot((10, 960), (20, 40), (80, 24)), Spot { cell: (1, 24), sub: None });
-    }
-
-    #[test]
-    fn a_pixel_report_overrides_the_cell_center() {
-        let g = Grid { col0: 30, cell_w: 20, cell_h: 40, top: 100, scale: 2.0 };
-        let spot = Spot { cell: (33, 3), sub: Some((0.25, 0.75)) };
-        assert_eq!(g.point(spot, 0.5), (22.5, 105.0));
-        assert_eq!(g.point(spot, 1.0), (22.5, 105.0));
-    }
-
-    #[test]
-    fn only_changed_selection_rects_count() {
-        let (a, b, c) = ([0.0, 0.0, 100.0, 19.0], [0.0, 19.0, 100.0, 19.0], [0.0, 38.0, 40.0, 19.0]);
-        assert_eq!(changed_rects(&[a, b, [0.0, 38.0, 20.0, 19.0]], &[a, b, c]), vec![[0.0, 38.0, 20.0, 19.0], c]);
-        assert_eq!(changed_rects(&[a, a], &[a]), vec![a]);
-        assert_eq!(changed_rects(&[], &[a]), vec![a]);
     }
 }

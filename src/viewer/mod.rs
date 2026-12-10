@@ -2,6 +2,7 @@ pub mod app;
 pub mod cache;
 pub mod chrome;
 mod clipboard;
+pub mod ink;
 pub mod keys;
 mod labels;
 mod link;
@@ -9,6 +10,7 @@ pub mod loading;
 pub mod picker;
 pub mod position;
 pub mod preview;
+pub mod session;
 pub mod themes;
 pub mod view;
 
