@@ -1,4 +1,4 @@
-import { type ReactNode, useEffect, useId, useRef, useState } from 'react';
+import { type ReactNode, useEffect, useRef, useState } from 'react';
 import {
   Alert,
   CodeBlock,
@@ -17,6 +17,7 @@ import {
   useLoop,
   usePointer,
 } from '@/components/mddog-frame';
+import { ImageZoom } from 'fumadocs-ui/components/image-zoom';
 import { cn } from '@/lib/cn';
 import { FlowSvg } from '@/components/flow-svg';
 
@@ -32,113 +33,18 @@ function Check({ done }: { done?: boolean }) {
   );
 }
 
-const dogYears =
-  '<math display="block"><msub><mi>age</mi><mtext>human</mtext></msub><mo>=</mo><mn>16</mn><mo>&#8289;</mo><mi>ln</mi><mo>&#8289;</mo><mo>(</mo><msub><mi>age</mi><mtext>dog</mtext></msub><mo>)</mo><mo>+</mo><mn>31</mn></math>';
-
-function FlowDiagram() {
-  return (
-    <div className="mdd-diagram lp-tour-diagram">
-      <FlowSvg id="lp-tour-arrow" />
-      <div className="mdd-diagram-buttons" aria-hidden>
-        <span>
-          <ExpandIcon />
-        </span>
-        <span>
-          <OcticonCopy />
-        </span>
-      </div>
-    </div>
-  );
-}
+const tourAlt =
+  'demo.md three ways: raw with cat, rendered by glow, and rendered by mddog with real fonts, a diagram, a photo of a dog, and math';
 
 export function TourWindow() {
-  const [open, setOpen] = useState(false);
-  const id = useId();
   return (
-    <div className="lp-tour" data-open={open || undefined}>
-      <div id={id} className="lp-frame">
-        <MddogFrame
-          command="mdd demo.md"
-          label="demo.md in mddog: a flowchart, a table, a Rust code block, headings in four sizes, a photo of a dog, a checklist, a note and a formula"
-          rows={null}
-          bar={<StatusBar left="demo.md" />}
-        >
-          <Page>
-            <h1>Demo</h1>
-            <p>
-              This is how mddog renders Markdown in your terminal. Everything works: real fonts, tables, diagrams, math, and images.
-            </p>
-            <h2>Diagrams work</h2>
-            <FlowDiagram />
-            <h2>Images work, too</h2>
-            <p>
-              <img className="mdd-img lp-tour-img" src="/tour/dog.webp" alt="" width={420} height={301} loading="lazy" decoding="async" />
-            </p>
-            <p>
-              <em>Our CTO, compensated generously with snacks.</em>
-            </p>
-            <h2>Syntax highlighting for 50+ languages</h2>
-            <CodeBlock>
-              <span className="mdd-line">
-                <span className="pl-k">fn</span> <span className="pl-en">main</span>() {'{'}
-              </span>
-              <span className="mdd-line">
-                {'    '}
-                <span className="pl-k">let</span> reviewers <span className="pl-k">=</span> <span className="pl-c1">1</span>;
-              </span>
-              <span className="mdd-line">
-                {'    '}
-                <span className="pl-en">println!</span>(<span className="pl-s">"{'{'}reviewers{'}'} dog on duty"</span>);
-              </span>
-              <span className="mdd-line">{'}'}</span>
-            </CodeBlock>
-            <h2>Headings get real sizes</h2>
-            <p>Most terminal viewers set all headings at the same font size. mddog shows their true form.</p>
-            <h3>So this h3 is smaller</h3>
-            <h4>And this h4 is even smaller</h4>
-            <h2>This is a table</h2>
-            <table>
-              <thead>
-                <tr>
-                  <th>In this file</th>
-                  <th className="mdd-num">Count</th>
-                </tr>
-              </thead>
-              <tbody>
-                <tr>
-                  <td>Heading sizes</td>
-                  <td className="mdd-num">4</td>
-                </tr>
-                <tr>
-                  <td>Dogs</td>
-                  <td className="mdd-num">1</td>
-                </tr>
-              </tbody>
-            </table>
-            <h2>Checklists check</h2>
-            <ul className="mdd-tasks">
-              <li>
-                <Check done />
-                Render the table
-              </li>
-              <li>
-                <Check />
-                Teach the dog to merge
-              </li>
-            </ul>
-            <Alert kind="note">
-              <p>Did you know? mddog's name was inspired by mdcat.</p>
-            </Alert>
-            <h2>The math is mathing</h2>
-            <div className="mdd-math" dangerouslySetInnerHTML={{ __html: dogYears }} />
-          </Page>
-        </MddogFrame>
-      </div>
-      {!open && (
-        <button type="button" className="lp-pill lp-pill-soft lp-tour-more" aria-controls={id} onClick={() => setOpen(true)}>
-          Expand
-        </button>
-      )}
+    <div className="lp-tour">
+      <span className="lp-shot-light">
+        <ImageZoom className="lp-shot-img" src="/tour/demo-light.webp" alt={tourAlt} width={1362} height={1040} />
+      </span>
+      <span className="lp-shot-dark">
+        <ImageZoom className="lp-shot-img" src="/tour/demo-dark.webp" alt={tourAlt} width={1362} height={1040} />
+      </span>
     </div>
   );
 }

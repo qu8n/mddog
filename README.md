@@ -16,22 +16,23 @@
 
 <p align="center">
   <a href="https://mddog.dev"><picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/before-after-dark.webp">
-    <img src="assets/before-after-light.webp" width="100%" alt="plan.md printed raw with cat, then rendered by mddog with a note, a diagram, a table, a diff, math, and a checklist"/>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/demo-dark.webp">
+    <img src="assets/demo-light.webp" width="100%" alt="demo.md three ways: raw with cat, rendered by glow, and rendered by mddog with real fonts, a diagram, a photo of a dog, and math"/>
   </picture></a>
 </p>
 
 ## Why mddog?
 
-|                                       | mddog | Text-based terminal viewers | Code editor preview |
-|---------------------------------------|:-----:|:---------------------------:|:-------------------:|
-| Stays in the terminal                 | ✅    | ✅                          | 🚫                  |
-| Real fonts and heading sizes          | ✅    | 🚫                          | ✅                  |
-| Diagrams and math drawn as graphics   | ✅    | 🚫                          | Some                |
-| Images                                | ✅    | Some                        | ✅                  |
-| Live reload                           | ✅    | Some                        | ✅                  |
+|                                        | mddog | Text-based terminal viewers | Code editor preview |
+|----------------------------------------|:-----:|:---------------------------:|:-------------------:|
+| Stays in the terminal                  | ✅    | ✅                          | 🚫                  |
+| Uses regular fonts, not just monospace | ✅    | 🚫                          | ✅                  |
+| Shows headings in different sizes      | ✅    | Some                        | ✅                  |
+| Draws diagrams and math as graphics    | ✅    | 🚫                          | Some                |
+| Shows images, not just links           | ✅    | Some                        | ✅                  |
+| Reloads automatically when you save    | ✅    | Some                        | ✅                  |
 
-<sub><em>Compared in November 2026 to terminal viewers like glow, leaf, mdcat, Frogmouth, and rich-cli, and to the built-in Markdown previews in VS Code, Cursor, Zed, and JetBrains IDEs.</em></sub>
+<sub><em>Compared in December 2026 to terminal viewers like glow, leaf, mdcat, Frogmouth, and rich-cli, and to the built-in Markdown previews in VS Code, Cursor, Zed, and JetBrains IDEs.</em></sub>
 
 ## Features
 
