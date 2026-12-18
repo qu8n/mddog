@@ -40,6 +40,10 @@ pub enum Cmd {
     Reload,
     Help,
     Quit,
+    PreviewLineDown,
+    PreviewLineUp,
+    PreviewScreenDown,
+    PreviewScreenUp,
 }
 
 const ALL: &[(Cmd, &str, &[&str])] = &[
@@ -73,11 +77,20 @@ const ALL: &[(Cmd, &str, &[&str])] = &[
     (Cmd::Reload, "reload", &["r"]),
     (Cmd::Help, "help", &["?"]),
     (Cmd::Quit, "quit", &["q"]),
+    (Cmd::PreviewLineDown, "preview_line_down", &["Ctrl-e"]),
+    (Cmd::PreviewLineUp, "preview_line_up", &["Ctrl-y"]),
+    (Cmd::PreviewScreenDown, "preview_screen_down", &["Ctrl-f"]),
+    (Cmd::PreviewScreenUp, "preview_screen_up", &["Ctrl-b"]),
 ];
 
 impl Cmd {
     pub fn name(self) -> &'static str {
         ALL.iter().find(|(c, _, _)| *c == self).map_or("", |(_, n, _)| n)
+    }
+
+    /// A command of the file list's preview, whose keys are apart from the page's.
+    pub const fn preview(self) -> bool {
+        matches!(self, Cmd::PreviewLineDown | Cmd::PreviewLineUp | Cmd::PreviewScreenDown | Cmd::PreviewScreenUp)
     }
 }
 
@@ -129,6 +142,11 @@ impl Bind {
         };
         named.into()
     }
+}
+
+/// A key the file list types with or runs its own action on, so a preview command can't take it.
+fn listed(b: Bind) -> bool {
+    matches!(b, Bind::One(Key::Char(_) | Key::Backspace | Key::Ctrl('t' | 'g' | 'u' | 'w')) | Bind::Two(..))
 }
 
 fn plain(c: char) -> bool {
@@ -188,7 +206,7 @@ impl Keymap {
             };
             let mut parsed = keys.is_empty();
             for k in keys {
-                match parse(k) {
+                match parse(k).filter(|b| !cmd.preview() || !listed(*b)) {
                     Some(b) => {
                         parsed = true;
                         if !set.contains(&(b, cmd)) {
@@ -202,11 +220,11 @@ impl Keymap {
                 named.push(cmd);
             }
         }
-        let clash = |i: usize| set.iter().enumerate().any(|(j, &(b, _))| j != i && b.overlaps(set[i].0));
+        let clash = |i: usize| set.iter().enumerate().any(|(j, &(b, c))| j != i && c.preview() == set[i].1.preview() && b.overlaps(set[i].0));
         let keep: Vec<bool> = (0..set.len()).map(|i| !clash(i)).collect();
         for (i, &(a, ca)) in set.iter().enumerate() {
             for &(b, cb) in &set[i + 1..] {
-                if a.overlaps(b) {
+                if ca.preview() == cb.preview() && a.overlaps(b) {
                     notes.push(match a == b {
                         true => format!("{} is in both keys.{} and keys.{}, so it does neither", a.name(), ca.name(), cb.name()),
                         false => format!("{} in keys.{} and {} in keys.{} clash, so neither works", a.name(), ca.name(), b.name(), cb.name()),
@@ -215,13 +233,18 @@ impl Keymap {
             }
         }
         notes.extend(refused);
-        let mut map: Vec<(Bind, Cmd)> = Keymap::default().0.into_iter().filter(|(d, c)| !named.contains(c) && !set.iter().any(|(b, _)| b.overlaps(*d))).collect();
+        let mut map: Vec<(Bind, Cmd)> = Keymap::default().0.into_iter().filter(|(d, c)| !named.contains(c) && !set.iter().any(|(b, x)| x.preview() == c.preview() && b.overlaps(*d))).collect();
         map.extend(set.iter().zip(keep).filter(|(_, k)| *k).map(|(x, _)| *x));
         Keymap(map)
     }
 
     pub fn get(&self, b: Bind) -> Option<Cmd> {
-        self.0.iter().find(|(x, _)| *x == b).map(|(_, c)| *c)
+        self.0.iter().find(|(x, c)| *x == b && !c.preview()).map(|(_, c)| *c)
+    }
+
+    /// The preview command `key` runs in the file list.
+    pub fn preview(&self, key: Key) -> Option<Cmd> {
+        self.0.iter().find(|(x, c)| *x == Bind::One(key) && c.preview()).map(|(_, c)| *c)
     }
 
     pub fn key(&self, key: Key) -> Option<Cmd> {
@@ -229,7 +252,7 @@ impl Keymap {
     }
 
     pub fn leads(&self, c: char) -> bool {
-        self.0.iter().any(|(b, _)| matches!(b, Bind::Two(a, _) if *a == c))
+        self.0.iter().any(|(b, cmd)| !cmd.preview() && matches!(b, Bind::Two(a, _) if *a == c))
     }
 
     pub fn binds(&self, cmd: Cmd) -> impl Iterator<Item = Bind> + '_ {
@@ -533,6 +556,30 @@ mod tests {
         let list = toml.split("# Commands:").nth(1).unwrap_or("").split('.').next().unwrap_or("");
         let listed: Vec<&str> = list.split([',', '#', ' ', '\n']).filter(|w| !w.is_empty()).collect();
         assert_eq!(listed, names, "config.example.toml command list");
+    }
+
+    #[test]
+    fn preview_keys_are_apart_from_the_page_s_and_never_printable() {
+        let map = Keymap::default();
+        assert_eq!(map.key(Key::Ctrl('e')), Some(Cmd::LineDown));
+        assert_eq!(map.preview(Key::Ctrl('e')), Some(Cmd::PreviewLineDown));
+        assert_eq!(map.preview(Key::Ctrl('b')), Some(Cmd::PreviewScreenUp));
+        assert_eq!((map.key(Key::Ctrl('f')), map.preview(Key::Ctrl('f'))), (Some(Cmd::ScreenDown), Some(Cmd::PreviewScreenDown)));
+        assert_eq!(map.preview(Key::Char('j')), None);
+        let (map, _, notes) = build(&[("preview_line_down", &["Down", "j", "jj"]), ("line_down", &["Down"])]);
+        assert_eq!(map.names(Cmd::PreviewLineDown), ["↓"]);
+        assert_eq!(map.key(Key::Down), Some(Cmd::LineDown));
+        assert_eq!(map.preview(Key::Ctrl('e')), None);
+        assert_eq!(notes, ["keys.preview_line_down can't use \"j\", ignored", "keys.preview_line_down can't use \"jj\", ignored"]);
+        let (map, _, notes) = build(&[("preview_screen_down", &["Ctrl-t", "Ctrl-g", "Ctrl-u", "Ctrl-w", "Backspace", "PgDn"])]);
+        assert_eq!(map.names(Cmd::PreviewScreenDown), ["PgDn"]);
+        assert_eq!(notes.len(), 5, "{notes:?}");
+        let (map, _, notes) = build(&[("preview_line_up", &["Ctrl-e"])]);
+        assert!(notes.is_empty() && map.preview(Key::Ctrl('e')) == Some(Cmd::PreviewLineUp) && map.preview(Key::Ctrl('y')).is_none());
+        assert_eq!(map.key(Key::Ctrl('e')), Some(Cmd::LineDown), "the page keeps its own Ctrl-e");
+        let (map, _, notes) = build(&[("preview_line_down", &["Ctrl-i"])]);
+        assert!(notes.is_empty() && map.preview(Key::Ctrl('i')) == Some(Cmd::PreviewLineDown));
+        assert_eq!(map.key(Key::Ctrl('i')), Some(Cmd::Forward), "the page keeps Tab");
     }
 
     #[test]

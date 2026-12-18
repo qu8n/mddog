@@ -178,6 +178,22 @@ fn pixel_spot((x, y): (u16, u16), (cell_w, cell_h): (u32, u32), (cols, rows): (u
     Spot { cell, sub: Some((cx.fract(), cy.fract())) }
 }
 
+/// `k` with its pointer position in cells, as the list counts them.
+fn in_cells(k: Key, spot: impl Fn(u16, u16) -> Spot) -> Key {
+    let at = |f: &dyn Fn(u16, u16) -> Key, x, y| {
+        let (c, r) = spot(x, y).cell;
+        f(c, r)
+    };
+    match k {
+        Key::Mouse(click, x, y) => at(&|c, r| Key::Mouse(click, c, r), x, y),
+        Key::WheelUp(x, y) => at(&Key::WheelUp, x, y),
+        Key::WheelDown(x, y) => at(&Key::WheelDown, x, y),
+        Key::WheelLeft(x, y) => at(&Key::WheelLeft, x, y),
+        Key::WheelRight(x, y) => at(&Key::WheelRight, x, y),
+        k => k,
+    }
+}
+
 const HC_STAND_IN_CELL: (u16, u16) = (9, 18);
 
 fn hc_stand_in(size: Size, cell: Option<(u16, u16)>) -> bool {
@@ -847,14 +863,10 @@ impl Viewer {
             }
             Event::Key(k) if self.listing => {
                 trace::log(format_args!("key {k:?}"));
-                let k = match k {
-                    Key::Mouse(click, x, y) => {
-                        let spot = self.spot(x, y);
-                        self.hover_at = Some((spot, u32::MAX));
-                        Key::Mouse(click, spot.cell.0, spot.cell.1)
-                    }
-                    k => k,
-                };
+                if let Key::Mouse(_, x, y) | Key::WheelUp(x, y) | Key::WheelDown(x, y) | Key::WheelLeft(x, y) | Key::WheelRight(x, y) = k {
+                    self.hover_at = Some((self.spot(x, y), u32::MAX));
+                }
+                let k = in_cells(k, |x, y| self.spot(x, y));
                 let Some(p) = self.picker.as_mut() else { return false };
                 let pick = p.handle(k, self.size.cols, self.size.rows);
                 if pick == Pick::Close {
@@ -2264,7 +2276,7 @@ impl Viewer {
         if self.listing
             && let Some(pk) = &self.preview
             && let Some((_, keys)) = self.preview_keys()
-            && keys.first().is_some_and(|k| pk.wanted().is_some_and(|w| w != k))
+            && keys.first().is_some_and(|k| pk.wanted().is_some_and(|w| !w.same_file(k)))
         {
             self.show();
         }
@@ -2573,19 +2585,31 @@ impl Viewer {
     fn place_preview(&mut self, out: &mut String) {
         out.push_str("\x1b7");
         match self.preview_keys() {
-            Some((area, keys)) => {
+            Some((area, mut keys)) => {
                 let first = 500_000_000 + (std::process::id() % 1000) * 100_000;
                 let pk = self.preview.get_or_insert_with(|| Preview::new(self.tx.clone(), self.probe.medium(), self.probe.storage_limit(), first, !self.probe.iterm2()));
                 let job = (self.scale, self.shown.theme(), config::font_smoothing(), self.probe.display_p3());
+                let mut at = 0;
+                if let (Some(k), Some(p)) = (keys.first_mut(), self.picker.as_mut()) {
+                    let ch = self.cell_h.max(1);
+                    if let Some(px) = pk.follow(k, self.scale, p.preview_rows()) {
+                        p.set_preview_rows(px / ch);
+                    }
+                    if let Some((px, end)) = pk.reach(k, p.preview_rows() * ch) {
+                        p.limit_preview(px / ch, end);
+                    }
+                    at = p.preview_rows() * self.cell_h;
+                    *k = pk.aim(k.clone(), at);
+                }
                 pk.want(keys.clone(), job, out, Instant::now());
-                pk.place(keys.first(), area, out);
+                pk.place(keys.first(), at, area, out);
                 let shown = pk.shown().map(|k| k.path.clone());
                 let failed = keys.first().is_some_and(|k| pk.failed(k));
                 self.draw_label(out, area, keys.first().map(|k| k.path.as_path()), shown.as_deref(), failed);
             }
             None => {
                 if let Some(pk) = self.preview.as_mut() {
-                    pk.place(None, Area { col: 0, row: 0, cols: 0, rows: 0 }, out);
+                    pk.place(None, 0, Area { col: 0, row: 0, cols: 0, rows: 0 }, out);
                 }
             }
         }
@@ -2923,6 +2947,16 @@ mod tests {
         assert_eq!(pixel_spot((50, 95), (20, 40), (80, 24)), Spot { cell: (3, 3), sub: Some((0.5, 0.375)) });
         assert_eq!(pixel_spot((1600, 10), (20, 40), (80, 24)), Spot { cell: (80, 1), sub: None });
         assert_eq!(pixel_spot((10, 960), (20, 40), (80, 24)), Spot { cell: (1, 24), sub: None });
+    }
+
+    #[test]
+    fn list_wheels_and_clicks_count_in_cells() {
+        let px = |x, y| pixel_spot((x, y), (8, 16), (80, 24));
+        assert_eq!(in_cells(Key::WheelDown(156, 280), px), Key::WheelDown(20, 18));
+        assert_eq!(in_cells(Key::WheelUp(156, 280), px), Key::WheelUp(20, 18));
+        assert_eq!(in_cells(Key::Mouse(Click::Press, 156, 280), px), Key::Mouse(Click::Press, 20, 18));
+        assert_eq!(in_cells(Key::WheelDown(20, 18), |x, y| Spot { cell: (x, y), sub: None }), Key::WheelDown(20, 18));
+        assert_eq!(in_cells(Key::Char('a'), px), Key::Char('a'));
     }
 
     #[test]

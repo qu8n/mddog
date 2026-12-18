@@ -1961,6 +1961,127 @@ fn a_pixel_click_in_the_list_follows_a_font_size_change() {
 }
 
 #[test]
+fn the_wheel_scrolls_the_list_preview_under_the_pointer() {
+    let dir = scratch("listwheel");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    let now = std::time::SystemTime::now();
+    let long: String = (0..300).map(|i| format!("line {i}\n\n")).collect();
+    std::fs::write(dir.join("a.md"), format!("# A title\n\n{long}")).unwrap();
+    let b = dir.join("b.md");
+    std::fs::write(&b, "# B title\n").unwrap();
+    std::fs::File::options().write(true).open(&b).unwrap().set_modified(now - Duration::from_secs(600)).unwrap();
+    let mut reply = probe_reply((18, 38));
+    reply.splice(0..0, *b"\x1b[?1016;2$y");
+    let trace = dir.join("trace.log");
+    let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
+    let Viewer { mut child, tty, out } = start_replying(env!("CARGO_BIN_EXE_mdd").as_ref(), &[dir.to_str().unwrap()], None, 80, (18, 38), reply, &env, false);
+    wait_for(&out, 0, b"A title");
+    wait_count(&trace, "preview sent", 1);
+    // 80 by 40 cells: the list takes rows 4 to 20 and the preview rows 22 to 39. Cell (10, 30) is in the preview.
+    let mut tty = tty;
+    tty.write_all(b"\x1b[<65;171;1121M").unwrap();
+    wait_trace(&trace, "a.md top=114 ");
+    // Cell (10, 5) is in the list: the selection moves, and the next file starts at its top.
+    tty.write_all(b"\x1b[<65;171;171M").unwrap();
+    wait_trace(&trace, "b.md top=0 ");
+    tty.write_all(b"\x03").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A list over `a.md`, newest, and an older `b.md`, in 80 by 40 cells of 18 by 38 px: the list takes rows 4 to 20
+/// and the preview rows 22 to 39.
+fn preview_list(name: &str, a: &str) -> (std::path::PathBuf, std::path::PathBuf, Viewer) {
+    let dir = scratch(name);
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join("a.md"), a).unwrap();
+    let b = dir.join("b.md");
+    std::fs::write(&b, "# B title\n").unwrap();
+    std::fs::File::options().write(true).open(&b).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(600)).unwrap();
+    let trace = dir.join("trace.log");
+    let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
+    let v = start_replying(env!("CARGO_BIN_EXE_mdd").as_ref(), &[dir.to_str().unwrap()], None, 80, (18, 38), probe_reply((18, 38)), &env, false);
+    wait_for(&v.out, 0, b"A title");
+    wait_count(&trace, "preview sent", 1);
+    (dir, trace, v)
+}
+
+/// The number after `key=` in `line`.
+fn field(line: &str, key: &str) -> u32 {
+    line.split(' ').find_map(|w| w.strip_prefix(key)).and_then(|v| v.parse().ok()).unwrap_or_else(|| panic!("no {key} in {line}"))
+}
+
+#[test]
+fn the_preview_keys_scroll_the_list_preview_and_keep_the_selection() {
+    let long: String = (0..300).map(|i| format!("line {i}\n\n")).collect();
+    let (dir, trace, Viewer { mut child, mut tty, .. }) = preview_list("listkeys", &format!("# A title\n\n{long}"));
+    // Ctrl-e three times: three rows of 38 px. Ctrl-f a screen, the preview's 18 rows less 2.
+    tty.write_all(b"\x05\x05\x05").unwrap();
+    wait_trace(&trace, "a.md top=114 ");
+    tty.write_all(b"\x06").unwrap();
+    wait_trace(&trace, &format!("a.md top={} ", 114 + 16 * 38));
+    let tops = std::fs::read_to_string(&trace).unwrap().matches("a.md top=0 ").count();
+    tty.write_all(b"\x02\x19\x19\x19").unwrap();
+    wait_count(&trace, "a.md top=0 ", tops + 1);
+    tty.write_all(b"\x03").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let log = std::fs::read_to_string(&trace).unwrap_or_default();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(!log.contains("b.md top="), "the selection moved");
+}
+
+#[test]
+fn a_font_size_change_keeps_the_preview_on_the_same_text() {
+    let words = "word ".repeat(40);
+    let paras: String = (0..120).map(|i| format!("para {i} {words}\n\n")).collect();
+    let (dir, trace, Viewer { mut child, tty, .. }) = preview_list("listfontanchor", &format!("# A title\n\n{paras}"));
+    let mut tty = tty;
+    tty.write_all(b"\x06\x06").unwrap();
+    wait_trace(&trace, &format!("a.md top={} ", 2 * 16 * 38));
+    // A bigger font in the same window: 60 by 30 cells of 24 by 50 px. The preview gets narrower, so the text wraps
+    // again.
+    resize(&tty, libc::winsize { ws_row: 30, ws_col: 60, ws_xpixel: 1440, ws_ypixel: 1520 });
+    wait_trace(&trace, "mark resize");
+    wait_trace(&trace, "preview settled");
+    let log = std::fs::read_to_string(&trace).unwrap();
+    let line = |mark: &str| log.lines().find(|l| l.contains(mark)).unwrap().to_string();
+    let (anchor, settled) = (line("preview anchor"), line("preview settled"));
+    let top = field(&settled, "top=");
+    wait_trace(&trace, &format!("a.md top={top} "));
+    let log = std::fs::read_to_string(&trace).unwrap();
+    let after = &log[log.find("preview settled").unwrap()..];
+    let placed = after.lines().find(|l| l.contains("preview placed") && l.contains(&format!("a.md top={top} "))).unwrap().to_string();
+    tty.write_all(b"\x03").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_ne!(field(&anchor, "line="), 0);
+    assert_eq!(field(&anchor, "line="), field(&placed, "line="), "{placed}");
+}
+
+#[test]
+fn a_held_screen_key_shows_each_part_as_it_is_drawn() {
+    let long: String = (0..300).map(|i| format!("line {i}\n\n")).collect();
+    let (dir, trace, Viewer { mut child, mut tty, .. }) = preview_list("listheld", &format!("# A title\n\n{long}"));
+    wait_trace(&trace, "a.md top=0 ");
+    std::thread::sleep(Duration::from_millis(300));
+    let start = std::fs::read_to_string(&trace).unwrap().len();
+    for _ in 0..30 {
+        tty.write_all(b"\x06").unwrap();
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    std::thread::sleep(Duration::from_millis(1500));
+    let log = std::fs::read_to_string(&trace).unwrap()[start..].to_string();
+    tty.write_all(b"\x03").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let _ = std::fs::remove_dir_all(&dir);
+    let drawn = log.matches("mark preview drawn").count();
+    let mut parts: Vec<u32> = log.lines().filter(|l| l.contains("preview placed")).map(|l| field(l, "from=")).collect();
+    parts.dedup();
+    // A busy machine can draw two parts between places.
+    assert!(drawn >= 3 && parts.len() * 2 > drawn, "{drawn} drawn, placed from {parts:?}");
+}
+
+#[test]
 fn esc_in_the_startup_list_quits_and_in_a_file_goes_back() {
     let dir = scratch("listesc");
     std::fs::write(dir.join("a.md"), "# A title\n").unwrap();

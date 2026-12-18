@@ -9,6 +9,7 @@ use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use super::Event;
+use super::keys::{Bind, Cmd, Keymap};
 use crate::config::{ListPreview, Position};
 use crate::term::{self, Click, Key};
 use crate::theme::{Palette, bg, fg};
@@ -50,6 +51,11 @@ impl Split {
         let c = usize::from(col.checked_sub(1)?);
         let in_cols = (usize::from(self.list_col)..usize::from(self.list_col) + self.list_cols).contains(&c);
         row.checked_sub(self.list_row + 1).map(usize::from).filter(|&r| r < self.list_rows && in_cols)
+    }
+
+    /// Whether the cell at `col`, `row`, which count from 1, is in the preview.
+    fn in_preview(&self, col: u16, row: u16) -> bool {
+        self.preview.is_some_and(|a| col > a.col && col <= a.col + a.cols && row > a.row && row <= a.row + a.rows)
     }
 
     /// The line between the list and the preview: a column (true) or a row (false), and its index.
@@ -118,6 +124,17 @@ struct Row {
     hits: Vec<u32>,
 }
 
+/// The preview's scroll for one file, in rows: where it is, how far it can go, whether that is the file's end, and
+/// how much further a scroll asked for before more is drawn. Another selection starts at the top.
+#[derive(Debug, PartialEq, Eq)]
+struct Scroll {
+    path: PathBuf,
+    rows: u32,
+    max: u32,
+    end: bool,
+    ahead: u32,
+}
+
 pub struct Picker {
     pub root: PathBuf,
     /// A one-off message shown in the header, such as a file that failed to open.
@@ -135,6 +152,7 @@ pub struct Picker {
     pressed: bool,
     pv: ListPreview,
     hidden: bool,
+    scroll: Option<Scroll>,
     all: bool,
     wake: Option<Sender<Event>>,
 }
@@ -403,6 +421,7 @@ impl Picker {
             pressed: false,
             pv: crate::config::get().file_list.preview,
             hidden: !crate::config::get().file_list.preview.show_by_default,
+            scroll: None,
             all: false,
             wake: None,
         }
@@ -452,6 +471,7 @@ impl Picker {
         self.items.clear();
         self.rows.clear();
         (self.sel, self.top) = (0, 0);
+        self.scroll = None;
         self.done = false;
         self.pressed = false;
         self.stop.store(true, Ordering::Relaxed);
@@ -529,6 +549,48 @@ impl Picker {
         self.rows.get(self.sel).map(|r| self.items[r.item].path.as_path())
     }
 
+    fn scroll(&self) -> Option<&Scroll> {
+        self.scroll.as_ref().filter(|s| Some(s.path.as_path()) == self.selected())
+    }
+
+    /// How far the preview of the selected file is scrolled, in rows.
+    pub fn preview_rows(&self) -> u32 {
+        self.scroll().map_or(0, |s| s.rows)
+    }
+
+    /// Lets the selected file's preview scroll `max` rows, and takes up a scroll asked for past the last limit. Only
+    /// a known `end` pulls a deeper scroll back.
+    pub fn limit_preview(&mut self, max: u32, end: bool) {
+        let Some(path) = self.selected().map(Path::to_path_buf) else { return };
+        let (rows, ahead) = self.scroll().map_or((0, 0), |s| (s.rows, s.ahead));
+        let max = if end { max } else { max.max(rows) };
+        let to = rows.saturating_add(ahead).min(max);
+        let ahead = if end { 0 } else { rows.saturating_add(ahead) - to };
+        self.scroll = Some(Scroll { path, rows: to, max, end, ahead });
+    }
+
+    /// Puts the selected file's preview at `rows`, as a font size change finds its text again.
+    pub fn set_preview_rows(&mut self, rows: u32) {
+        let Some(path) = self.selected().map(Path::to_path_buf) else { return };
+        let (max, end) = self.scroll().map_or((0, false), |s| (s.max, s.end));
+        self.scroll = Some(Scroll { path, rows, max: max.max(rows), end, ahead: 0 });
+    }
+
+    fn scroll_preview(&mut self, down: bool, by: u32) -> Pick {
+        let sel = self.selected().map(Path::to_path_buf);
+        let Some(s) = self.scroll.as_mut().filter(|s| Some(&s.path) == sel.as_ref()) else { return Pick::Nothing };
+        let (rows, ahead) = (s.rows, s.ahead);
+        if down {
+            let want = rows.saturating_add(ahead).saturating_add(by);
+            s.rows = want.min(s.max);
+            // Past what is drawn, the rest waits for the next part.
+            s.ahead = if s.end { 0 } else { want - s.rows };
+        } else {
+            (s.rows, s.ahead) = (rows.saturating_sub(by), 0);
+        }
+        if (s.rows, s.ahead) == (rows, ahead) { Pick::Nothing } else { Pick::Redraw }
+    }
+
     fn move_by(&mut self, d: isize) -> Pick {
         let last = self.rows.len().saturating_sub(1);
         let to = self.sel.saturating_add_signed(d).min(last);
@@ -553,7 +615,12 @@ impl Picker {
 
     pub fn handle(&mut self, key: Key, cols: u16, rows: u16) -> Pick {
         let noted = self.note.take().is_some();
-        match self.key(key, self.split(cols, rows)) {
+        let before = self.selected().map(Path::to_path_buf);
+        let pick = self.key(key, self.split(cols, rows));
+        if self.selected() != before.as_deref() {
+            self.scroll = None;
+        }
+        match pick {
             Pick::Nothing if noted => Pick::Redraw,
             p => p,
         }
@@ -561,6 +628,13 @@ impl Picker {
 
     fn key(&mut self, key: Key, split: Split) -> Pick {
         let page = split.list_rows as isize;
+        if let (Some(a), Some(cmd)) = (split.preview, crate::config::get().keys.preview(key)) {
+            let screen = u32::from(a.rows).saturating_sub(2).max(1);
+            return match cmd {
+                Cmd::PreviewLineDown | Cmd::PreviewLineUp => self.scroll_preview(cmd == Cmd::PreviewLineDown, 1),
+                _ => self.scroll_preview(cmd == Cmd::PreviewScreenDown, screen),
+            };
+        }
         match key {
             Key::Enter => self.selected().map_or(Pick::Nothing, |p| Pick::Open(p.to_path_buf())),
             Key::Esc => Pick::Close,
@@ -577,6 +651,7 @@ impl Picker {
                 }
                 Pick::Redraw
             }
+            Key::WheelUp(col, row) | Key::WheelDown(col, row) if split.in_preview(col, row) => self.scroll_preview(matches!(key, Key::WheelDown(..)), super::app::WHEEL),
             Key::Up | Key::Ctrl('p') | Key::WheelUp(..) => self.move_by(-1),
             Key::Down | Key::Ctrl('n') | Key::WheelDown(..) => self.move_by(1),
             Key::PageUp => self.move_by(-page),
@@ -689,11 +764,18 @@ impl Picker {
                 out.push_str(&format!("\x1b[{};2H{line}{}{reset}", at + 1, "─".repeat(cols.saturating_sub(2))));
             }
         }
-        let hints = [("↑↓", "move"), ("Enter", "open"), ("Esc", "back"), ("Ctrl-u", "clear"), ("Ctrl-t", "preview"), ("Ctrl-g", "ignored")];
+        let mut hints: Vec<(String, &str)> =
+            [("↑↓", "move"), ("Enter", "open"), ("Esc", "back"), ("Ctrl-u", "clear"), ("Ctrl-t", "preview"), ("Ctrl-g", "ignored")].map(|(k, l)| (k.to_string(), l)).into();
+        // Before Ctrl-g's, so it fits in 80 columns.
+        if split.preview.is_some()
+            && let Some(k) = scroll_hint(&crate::config::get().keys)
+        {
+            hints.insert(hints.len() - 1, (k, "scroll"));
+        }
         let mut bottom = String::new();
         let mut bw = 1;
         for (k, l) in hints {
-            let w = term::width(k) + term::width(l) + 3;
+            let w = term::width(&k) + term::width(l) + 3;
             if bw + w > cols {
                 break;
             }
@@ -702,6 +784,19 @@ impl Picker {
         }
         out.push_str(&format!("\x1b[{rows};1H{} {bottom}{}{reset}", bg(pal.bar_bg), " ".repeat(cols.saturating_sub(bw))));
         out.push_str(&format!("\x1b[2;{}H\x1b[?25h", 4 + qw));
+    }
+}
+
+/// The preview's line keys for the bottom row, such as `Ctrl-e/y`.
+fn scroll_hint(keys: &Keymap) -> Option<String> {
+    let name = |c| keys.binds(c).next().map(Bind::name);
+    match (name(Cmd::PreviewLineDown), name(Cmd::PreviewLineUp)) {
+        (Some(d), Some(u)) => Some(match (d.starts_with("Ctrl-"), u.strip_prefix("Ctrl-")) {
+            (true, Some(short)) => format!("{d}/{short}"),
+            _ => format!("{d}/{u}"),
+        }),
+        (Some(k), None) | (None, Some(k)) => Some(k),
+        (None, None) => None,
     }
 }
 
@@ -1139,6 +1234,122 @@ mod tests {
         let below = pv(|p| (p.position, p.narrow_columns) = (Position::Bottom, 0));
         assert_eq!(split(&below, false, 25, 40).preview, None);
         assert!(split(&below, false, 30, 40).preview.is_some());
+    }
+
+    #[test]
+    fn the_wheel_over_the_preview_scrolls_it_and_elsewhere_moves_the_selection() {
+        let mut p = picker(vec![item("a.md", "A", 60), item("b.md", "B", 120), item("c.md", "C", 180)]);
+        (p.pv, p.hidden) = (ListPreview::default(), false);
+        // At 150x40 the preview takes columns 76 to 150 and rows 4 to 39.
+        let a = Some(Path::new("/r/a.md"));
+        p.limit_preview(30, true);
+        assert_eq!(p.handle(Key::WheelDown(100, 10), 150, 40), Pick::Redraw);
+        assert_eq!((p.selected(), p.preview_rows()), (a, 3));
+        assert_eq!(p.handle(Key::WheelUp(100, 10), 150, 40), Pick::Redraw);
+        assert_eq!(p.handle(Key::WheelUp(100, 10), 150, 40), Pick::Nothing);
+        assert_eq!((p.selected(), p.preview_rows()), (a, 0));
+        assert_eq!(p.handle(Key::WheelDown(10, 5), 150, 40), Pick::Redraw);
+        assert_eq!((p.selected(), p.preview_rows()), (Some(Path::new("/r/b.md")), 0));
+        assert_eq!(p.handle(Key::WheelDown(75, 10), 150, 40), Pick::Redraw, "the line between them moves the selection");
+        assert_eq!(p.selected(), Some(Path::new("/r/c.md")));
+        p.handle(Key::WheelUp(10, 5), 150, 40);
+        p.handle(Key::Ctrl('t'), 150, 40);
+        p.limit_preview(30, true);
+        assert_eq!(p.handle(Key::WheelDown(100, 10), 150, 40), Pick::Redraw);
+        assert_eq!((p.selected(), p.preview_rows()), (Some(Path::new("/r/c.md")), 0), "with the preview hidden the wheel moves the selection");
+    }
+
+    #[test]
+    fn the_preview_scroll_stops_at_its_end_and_starts_over_on_another_file() {
+        let mut p = picker(vec![item("a.md", "A", 60), item("b.md", "B", 120)]);
+        (p.pv, p.hidden) = (ListPreview::default(), false);
+        let wheel = |p: &mut Picker, down: bool| p.handle(if down { Key::WheelDown(100, 10) } else { Key::WheelUp(100, 10) }, 150, 40);
+        assert_eq!(wheel(&mut p, true), Pick::Nothing, "nothing drawn yet, nothing to scroll");
+        p.limit_preview(4, true);
+        assert_eq!(wheel(&mut p, true), Pick::Redraw);
+        assert_eq!(p.preview_rows(), 3);
+        assert_eq!(wheel(&mut p, true), Pick::Redraw);
+        assert_eq!(p.preview_rows(), 4);
+        assert_eq!(wheel(&mut p, true), Pick::Nothing);
+        p.limit_preview(2, true);
+        assert_eq!(p.preview_rows(), 2);
+        p.handle(Key::Down, 150, 40);
+        assert_eq!(p.preview_rows(), 0);
+        p.handle(Key::Up, 150, 40);
+        assert_eq!(p.preview_rows(), 0, "back on the first file, it starts at the top");
+        p.limit_preview(4, true);
+        wheel(&mut p, true);
+        typed(&mut p, "zzz");
+        p.handle(Key::Ctrl('u'), 150, 40);
+        assert_eq!(p.preview_rows(), 0, "a filter that loses the file starts it over at the top");
+        p.limit_preview(4, true);
+        wheel(&mut p, true);
+        p.list(mpsc::channel().0);
+        assert_eq!(p.scroll, None);
+    }
+
+    #[test]
+    fn the_preview_keys_scroll_it_and_keep_the_selection() {
+        let mut p = picker(vec![item("a.md", "A", 60), item("b.md", "B", 120)]);
+        (p.pv, p.hidden) = (ListPreview::default(), false);
+        // At 150x40 the preview has 36 rows, so a screen is 34.
+        let a = Some(Path::new("/r/a.md"));
+        let key = |p: &mut Picker, c| (p.handle(Key::Ctrl(c), 150, 40), p.preview_rows());
+        assert_eq!(key(&mut p, 'e'), (Pick::Nothing, 0), "nothing drawn yet, nothing to scroll");
+        p.limit_preview(100, true);
+        assert_eq!(key(&mut p, 'e'), (Pick::Redraw, 1));
+        assert_eq!(key(&mut p, 'f'), (Pick::Redraw, 35));
+        assert_eq!(key(&mut p, 'f'), (Pick::Redraw, 69));
+        assert_eq!(key(&mut p, 'b'), (Pick::Redraw, 35));
+        assert_eq!(key(&mut p, 'y'), (Pick::Redraw, 34));
+        assert_eq!(key(&mut p, 'b'), (Pick::Redraw, 0));
+        assert_eq!(key(&mut p, 'y'), (Pick::Nothing, 0));
+        assert_eq!(p.selected(), a);
+        p.handle(Key::Ctrl('t'), 150, 40);
+        assert_eq!(key(&mut p, 'e'), (Pick::Nothing, 0), "with the preview hidden they do nothing");
+        assert_eq!(key(&mut p, 'f'), (Pick::Nothing, 0));
+        assert_eq!(p.selected(), a);
+    }
+
+    #[test]
+    fn a_scroll_past_what_is_drawn_stays_until_the_end_is_known() {
+        let mut p = picker(vec![item("a.md", "A", 60)]);
+        (p.pv, p.hidden) = (ListPreview::default(), false);
+        p.set_preview_rows(50);
+        p.limit_preview(10, false);
+        assert_eq!(p.preview_rows(), 50);
+        assert_eq!(p.handle(Key::WheelUp(100, 10), 150, 40), Pick::Redraw);
+        assert_eq!(p.preview_rows(), 47);
+        p.limit_preview(20, true);
+        assert_eq!(p.preview_rows(), 20);
+        // A screen down past what is drawn goes as far as it can, then the rest once more is drawn.
+        p.limit_preview(30, false);
+        assert_eq!(p.handle(Key::Ctrl('f'), 150, 40), Pick::Redraw);
+        assert_eq!(p.preview_rows(), 30);
+        p.limit_preview(100, false);
+        assert_eq!(p.preview_rows(), 54);
+        // At a known end there is nothing further to wait for.
+        p.limit_preview(60, true);
+        assert_eq!(p.handle(Key::Ctrl('f'), 150, 40), Pick::Redraw);
+        assert_eq!(p.handle(Key::Ctrl('f'), 150, 40), Pick::Nothing);
+        p.limit_preview(100, false);
+        assert_eq!(p.preview_rows(), 60);
+    }
+
+    #[test]
+    fn the_hint_row_names_the_preview_keys_while_it_shows() {
+        let pal = crate::theme::builtin("github-light").unwrap().palette;
+        let mut p = picker(vec![item("a.md", "A", 60)]);
+        (p.pv, p.hidden) = (ListPreview::default(), false);
+        let mut out = String::new();
+        p.draw(&mut out, 80, 40, SystemTime::UNIX_EPOCH, &pal);
+        assert!(out.contains("Ctrl-e/y") && !out.contains("Ctrl-g"), "{out}");
+        p.hidden = true;
+        let mut out = String::new();
+        p.draw(&mut out, 80, 40, SystemTime::UNIX_EPOCH, &pal);
+        assert!(!out.contains("Ctrl-e/y") && out.contains("Ctrl-g"));
+        let map = Keymap::build(&[("preview_line_down".to_string(), vec!["Down".to_string()])].into(), &mut vec![], &mut vec![]);
+        assert_eq!(scroll_hint(&map).as_deref(), Some("↓/Ctrl-y"));
     }
 
     #[test]

@@ -99,7 +99,7 @@ The interactive viewer and the file list.
 - `loading.rs`: the skeleton that shows while a slow file loads.
 - `picker.rs`: the file list, and how it shares the screen with the preview. `picker::listed` is the one check of `file_list.extensions`, used by the list, "Did you mean", the not-Markdown notice, and link following.
 - `themes.rs`: the theme list that T shows in the sidebar.
-- `preview.rs`: `Preview`, the file list's preview: the top screen of the selected file, drawn on a worker thread with its own `Engine` and kept off the network.
+- `preview.rs`: `Preview`, the file list's preview: the selected file from its top or where the wheel or keys scrolled it, kept on the same text across a font size change, drawn on a worker thread with its own `Engine` and kept off the network.
 - `link.rs` and `clipboard.rs`: following links, and copying text.
 
 **Architecture invariant:** `app.rs` holds no terminal or engine state. Besides the viewer's own pure modules (`labels`, `themes`), it depends only on `term::Key`. So it is tested row by row against `docs/behavior.md` without a terminal. `chrome.rs` is pure in the same way.
