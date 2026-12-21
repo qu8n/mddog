@@ -2038,8 +2038,7 @@ fn a_font_size_change_keeps_the_preview_on_the_same_text() {
     let mut tty = tty;
     tty.write_all(b"\x06\x06").unwrap();
     wait_trace(&trace, &format!("a.md top={} ", 2 * 16 * 38));
-    // A bigger font in the same window: 60 by 30 cells of 24 by 50 px. The preview gets narrower, so the text wraps
-    // again.
+    // A bigger font in the same window, 60 by 30 cells of 24 by 50 px, so the text wraps again.
     resize(&tty, libc::winsize { ws_row: 30, ws_col: 60, ws_xpixel: 1440, ws_ypixel: 1520 });
     wait_trace(&trace, "mark resize");
     wait_trace(&trace, "preview settled");

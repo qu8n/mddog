@@ -1,5 +1,5 @@
-//! The file list's preview: the selected file from its top, or from where the wheel or keys scrolled it, drawn on a
-//! worker thread with its own `Engine`.
+//! The file list's preview: the selected file, scrolled by the wheel or keys, drawn on a worker thread with its own
+//! `Engine`.
 //! It never uses the network, so browsing a cloned repo tells no image server which files went by.
 
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use crate::term::kitty::{self, Medium, Place, Shm};
 use crate::theme::Theme;
 
 const KEEP: usize = 6;
-/// A scrolled preview draws up to this many screens, so the wheel moves through drawn rows between draws.
+/// Screens drawn at once, so the wheel moves through drawn rows between draws.
 const SCREENS: u32 = 3;
 /// A screen of text takes about one source line per 7 CSS px of height.
 const MIN_LINES: usize = 40;
@@ -115,8 +115,7 @@ impl Entry {
     }
 }
 
-/// The selected file's text at the top of the preview, kept across a new size or theme until it is drawn again, and
-/// the rows guessed for it meanwhile.
+/// The text at the top of the selected file's preview, kept across a new size or theme until it is drawn again.
 struct Kept {
     path: PathBuf,
     mtime: SystemTime,
@@ -246,8 +245,8 @@ fn draw(engine: &mut Option<Engine>, job: &Job) -> Option<Drawn> {
     Some(Drawn { from, end, blocks: layout.blocks, tiles })
 }
 
-/// Of tiles stacked down from `from`, the parts that show in the screen `top..top + h`: each tile's id, how far below
-/// the screen's top it starts, and the rows of it to show, all in device px.
+/// The parts of tiles stacked from `from` that show in the screen `top..top + h`, as (id, offset on screen, offset in
+/// tile, rows), in device px.
 fn crop(tiles: &[(u32, u32)], from: u32, top: u32, h: u32) -> Vec<(u32, u32, u32, u32)> {
     let mut at = from;
     let mut parts = vec![];
@@ -365,10 +364,9 @@ impl Preview {
         self.held.iter().any(|e| &e.key == key)
     }
 
-    /// Asks for `keys`, the selected file first. A move to another file, or to another part of the same file,
-    /// replaces the requests not yet started. Only a move to another file waits for `REST` during a run. Direct
-    /// transmission costs tens of ms per image, so it gets only the selected file. Frees, into `out`, previews of
-    /// another size or theme.
+    /// Asks for `keys`, the selected file first, replacing the requests not yet started. Only a move to another file
+    /// waits for `REST` during a run. Direct transmission costs tens of ms per image, so it gets only the selected
+    /// file. Frees, into `out`, previews of another size or theme.
     pub fn want(&mut self, keys: Vec<Key>, job: (f64, &'static Theme, bool, bool), out: &mut String, now: Instant) {
         let (scale, theme, smooth, display_p3) = job;
         let Some(first) = keys.first().cloned() else { return };
@@ -381,7 +379,7 @@ impl Preview {
         let n = if self.medium.inline() || !self.ahead { 1 } else { keys.len() };
         let mut q = self.shared.q.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if self.wanted.as_ref() != Some(&first) {
-            // Another part of the same file is a scroll, not a move: it neither waits nor resets the move's state.
+            // A scroll within the same file isn't a move: it neither waits nor resets the move's state.
             let scroll = self.wanted.as_ref().is_some_and(|w| w.same_file(&first));
             let run = !scroll && self.moved.is_some_and(|t| now.saturating_duration_since(t) < REST);
             if !scroll {
@@ -412,9 +410,9 @@ impl Preview {
         self.shared.cv.notify_all();
     }
 
-    /// The part of `key`'s file to draw for a screen `at` device px down it: the part asked for or held while it
-    /// covers the screen, else a new one that lies mostly ahead in the direction of the scroll, as tall as the
-    /// budget allows. A part the terminal couldn't hold is asked for again one screen tall.
+    /// The part of `key`'s file to draw for the screen `at` device px down: the current one while it covers the
+    /// screen, else a new one mostly ahead of the scroll, as tall as the budget allows, or one screen tall if the
+    /// terminal couldn't hold it.
     pub fn aim(&self, key: Key, at: u32) -> Key {
         let (h, ch) = (key.height, key.cell_h.max(1));
         let screen = key.width as usize * h as usize * 4;
@@ -441,9 +439,8 @@ impl Preview {
         if failed(&k) { Key { top: at / ch * ch, span: h, ..k } } else { k }
     }
 
-    /// How far down `key`'s file a screen can start, in device px, and whether that is the end: at the end once it
-    /// is drawn, else a wheel tick past the bottom of the part the screen `at` px down is on or runs into, so the
-    /// scroll asks for more. None before any of that is drawn.
+    /// How far down a screen can start, in device px, and whether that is the file's end. Until the end is drawn,
+    /// it is a wheel tick past the drawn part near `at`, so the scroll asks for more. None before anything is drawn.
     pub fn reach(&self, key: &Key, at: u32) -> Option<(u32, bool)> {
         let parts: Vec<&Entry> = self.held.iter().filter(|e| !e.tiles.is_empty() && e.key.same_file(key)).collect();
         if let Some(end) = parts.iter().find_map(|e| e.end) {
@@ -453,9 +450,8 @@ impl Preview {
         near.map(|e| (e.from + e.drawn).saturating_sub(key.height) + super::app::WHEEL * key.cell_h).max().map(|px| (px, false))
     }
 
-    /// Keeps the selected file's text at the top across a new size or theme. Returns the device px to show it at:
-    /// a guess while the new size draws, then the spot the text landed on. `rows` is the scroll now, and a scroll
-    /// meanwhile drops the text kept.
+    /// Keeps the selected file's text at the top across a new size or theme, and returns where to show it in device
+    /// px: a guess until the redraw lands. A change in `rows`, the scroll, drops it.
     pub fn follow(&mut self, key: &Key, scale: f64, rows: u32) -> Option<u32> {
         let ch = key.cell_h.max(1);
         if self.kept.as_ref().is_some_and(|k| (&k.path, k.mtime) != (&key.path, key.mtime)) {
@@ -557,8 +553,8 @@ impl Preview {
         }
     }
 
-    /// Places `key`'s preview with the screen `at` device px down the file. Until it is ready, the part of the same
-    /// file on show while it scrolls, or else the last file's screen, stays, so the preview never flashes empty.
+    /// Places `key`'s preview `at` device px down the file. Until it is ready, the nearest drawn part of the file, or
+    /// else the last file's screen, stays, so the preview never flashes empty.
     pub fn place(&mut self, key: Option<&Key>, at: u32, area: Area, out: &mut String) {
         // The entry, and whether it holds the selected file's own screen.
         let pick = key.and_then(|k| {
@@ -577,8 +573,7 @@ impl Preview {
             let near = self.held.iter().enumerate().rev().filter(|(_, e)| part(e)).min_by_key(|(_, e)| gap(e));
             near.filter(|_| self.own).map(|(i, _)| (i, true))
         });
-        // Once a part that covers the screen is placed, the other parts of the same file are freed, but for its top
-        // screen, which a return to the file shows.
+        // Once a part covers the screen, the file's other parts are freed, except its top screen for a return.
         let pick = match (pick, key) {
             (Some((i, true)), Some(k)) if !self.held[i].tiles.is_empty() && self.held[i].from <= at && self.held[i].from + self.held[i].drawn >= at + k.height => {
                 let (chosen, top) = (self.held[i].key.clone(), self.held[i].from == 0);
@@ -1064,7 +1059,6 @@ mod tests {
         assert!(Preview::new(wake, Medium::Temp, 300 << 20, 1, true).seq >= 1 << 40);
     }
 
-    /// A file of `n` short paragraphs.
     fn long_file(tag: &str, n: usize) -> (PathBuf, Key) {
         let dir = std::env::temp_dir().join(format!("mddog-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1275,8 +1269,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A preview of a file of long paragraphs, which a new width wraps again, placed `at` px down, and the source line
-    /// at its top.
+    /// A long-paragraph file that a new width wraps again, placed `at` px down, and the source line at its top.
     fn scrolled(tag: &str, at: u32) -> (PathBuf, Preview, Receiver<Event>, Key, u32) {
         let dir = std::env::temp_dir().join(format!("mddog-{tag}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1295,7 +1288,6 @@ mod tests {
         (dir, p, events, k, line)
     }
 
-    /// Draws `k` at `at` px.
     fn redraw(p: &mut Preview, events: &Receiver<Event>, k: &Key, at: u32) {
         let th = crate::theme::builtin("github-light").unwrap();
         let aimed = p.aim(k.clone(), at);

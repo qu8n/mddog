@@ -88,7 +88,6 @@ impl Cmd {
         ALL.iter().find(|(c, _, _)| *c == self).map_or("", |(_, n, _)| n)
     }
 
-    /// A command of the file list's preview, whose keys are apart from the page's.
     pub const fn preview(self) -> bool {
         matches!(self, Cmd::PreviewLineDown | Cmd::PreviewLineUp | Cmd::PreviewScreenDown | Cmd::PreviewScreenUp)
     }
@@ -242,7 +241,6 @@ impl Keymap {
         self.0.iter().find(|(x, c)| *x == b && !c.preview()).map(|(_, c)| *c)
     }
 
-    /// The preview command `key` runs in the file list.
     pub fn preview(&self, key: Key) -> Option<Cmd> {
         self.0.iter().find(|(x, c)| *x == Bind::One(key) && c.preview()).map(|(_, c)| *c)
     }

@@ -58,8 +58,8 @@ window_title = "{file}"
 # mdd FILE opens any text file, whatever its extension.
 extensions = ["md", "markdown"]
 
-# The file list (Ctrl-p) shows the selected file next to the list. The wheel over it, Ctrl-e and Ctrl-y, and
-# Ctrl-f and Ctrl-b scroll it, and Ctrl-t hides or shows it until you quit.
+# The file list (Ctrl-p) shows the selected file next to the list. The wheel over it, Ctrl-e/y, and Ctrl-f/b
+# scroll it, and Ctrl-t hides or shows it until you quit.
 [file_list.preview]
 # Which side of the list it goes on: "right", "left", "top" or "bottom".
 position = "right"
@@ -83,10 +83,9 @@ show_by_default = true
 # An empty list turns a command off. Keys are written as ? shows them: b, B, Ctrl-b, PgUp, PgDn,
 # Space, Tab, Backspace, Home, End, Up, Down, Left, Right, or two characters such as gg.
 # Ctrl-c and Ctrl-z can't be moved, and Ctrl-c quits from the page and from help.
-# The preview_ commands scroll the file list's preview, apart from the page's keys, so one key can do
-# both. They can't use a character key, which types into the filter, or Backspace, Ctrl-t, Ctrl-g,
-# Ctrl-u, or Ctrl-w, which the list keeps. A list key given to them, such as Down, scrolls the
-# preview while it shows and keeps its own use while it's hidden.
+# The preview_ commands scroll the file list's preview, separate from the page's keys. They can't use
+# a character key, Backspace, Ctrl-t, Ctrl-g, Ctrl-u, or Ctrl-w. A list key such as Down given to
+# them scrolls the preview while it shows.
 # Enter, Esc, the digits, the mouse, and the rest of the file list keep their own keys, and so do the
 # find prompt (Ctrl-u clears it, Ctrl-w deletes a word), the link labels, and the theme list
 # (the line_down and line_up keys step, Space previews, Enter saves, Esc cancels).

@@ -222,7 +222,7 @@ How it works:
 - A key listed under multiple commands will not run
 - To turn a command off, give it an empty list. For example, `edit = []` makes `e` do nothing
 - `Ctrl-c` and `Ctrl-z` can't be remapped
-- The `preview_` commands scroll the [file list](/docs/file-list)'s preview, apart from the page's keys, so the same key can do both. They can't use a letter or another character key, which types into the filter, or `Backspace`, `Ctrl-t`, `Ctrl-g`, `Ctrl-u`, or `Ctrl-w`, which the list keeps for its own actions. A list key you give them, such as `Down`, scrolls the preview while it shows and keeps its own use while it's hidden
+- The `preview_` commands scroll the [file list](/docs/file-list)'s preview, separate from the page's keys. They can't use a character key, `Backspace`, `Ctrl-t`, `Ctrl-g`, `Ctrl-u`, or `Ctrl-w`. A list key such as `Down` given to them scrolls the preview while it shows
 - `Enter`, `Esc`, the digits, the mouse, and the rest of the file list keep their own keys, and so do:
   - The find prompt: `Ctrl-u` clears it and `Ctrl-w` deletes a word
   - The link labels: letters pick a label

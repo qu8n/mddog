@@ -124,8 +124,7 @@ struct Row {
     hits: Vec<u32>,
 }
 
-/// The preview's scroll for one file, in rows: where it is, how far it can go, whether that is the file's end, and
-/// how much further a scroll asked for before more is drawn. Another selection starts at the top.
+/// The preview's scroll for one file, in rows. `ahead` is a scroll asked for past what is drawn.
 #[derive(Debug, PartialEq, Eq)]
 struct Scroll {
     path: PathBuf,
@@ -553,13 +552,12 @@ impl Picker {
         self.scroll.as_ref().filter(|s| Some(s.path.as_path()) == self.selected())
     }
 
-    /// How far the preview of the selected file is scrolled, in rows.
     pub fn preview_rows(&self) -> u32 {
         self.scroll().map_or(0, |s| s.rows)
     }
 
-    /// Lets the selected file's preview scroll `max` rows, and takes up a scroll asked for past the last limit. Only
-    /// a known `end` pulls a deeper scroll back.
+    /// Caps the scroll at `max` rows and applies any scroll asked for past the old cap. Only a known `end` pulls it
+    /// back.
     pub fn limit_preview(&mut self, max: u32, end: bool) {
         let Some(path) = self.selected().map(Path::to_path_buf) else { return };
         let (rows, ahead) = self.scroll().map_or((0, 0), |s| (s.rows, s.ahead));
@@ -569,7 +567,6 @@ impl Picker {
         self.scroll = Some(Scroll { path, rows: to, max, end, ahead });
     }
 
-    /// Puts the selected file's preview at `rows`, as a font size change finds its text again.
     pub fn set_preview_rows(&mut self, rows: u32) {
         let Some(path) = self.selected().map(Path::to_path_buf) else { return };
         let (max, end) = self.scroll().map_or((0, false), |s| (s.max, s.end));
@@ -787,7 +784,6 @@ impl Picker {
     }
 }
 
-/// The preview's line keys for the bottom row, such as `Ctrl-e/y`.
 fn scroll_hint(keys: &Keymap) -> Option<String> {
     let name = |c| keys.binds(c).next().map(Bind::name);
     match (name(Cmd::PreviewLineDown), name(Cmd::PreviewLineUp)) {
@@ -1322,7 +1318,7 @@ mod tests {
         assert_eq!(p.preview_rows(), 47);
         p.limit_preview(20, true);
         assert_eq!(p.preview_rows(), 20);
-        // A screen down past what is drawn goes as far as it can, then the rest once more is drawn.
+        // Past what is drawn, Ctrl-f goes as far as it can and the rest waits for the next part.
         p.limit_preview(30, false);
         assert_eq!(p.handle(Key::Ctrl('f'), 150, 40), Pick::Redraw);
         assert_eq!(p.preview_rows(), 30);
