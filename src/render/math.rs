@@ -85,9 +85,7 @@ enum Node {
         sub: Option<Box<Node>>,
     },
     Text(String),
-    /// A font for a list of nodes: the command forms (`\mathrm{…}` and its
-    /// kin) hold their argument (false); the declaration forms `\rm`, `\bf`,
-    /// `\it` and `\cal` hold the rest of the group (true).
+    /// True for `\rm`, `\bf`, `\it` and `\cal`, which hold the rest of the group.
     Font(u8, Vec<Node>, bool),
     /// `\displaystyle` (true) or `\textstyle` (false) for the rest of the group.
     Style(bool, Vec<Node>),
@@ -976,129 +974,35 @@ fn class_of(n: &Node) -> AtomClass {
     }
 }
 
-/// Which edge of a node an edge walk looks at: its first atom (`Lead`) or
-/// its last (`Trail`).
-#[derive(Clone, Copy)]
-enum Side {
-    Lead,
-    Trail,
-}
-
-/// TeX's rule that a binary operator with nothing to join is ordinary, one
-/// side at a time: a binary demotes when what stands on its left is a
-/// binary, an operator, a relation, an opener or a punct — or nothing.
-fn demote_left(c: AtomClass, left: Option<AtomClass>) -> AtomClass {
-    if c == AtomClass::Bin && left.is_none_or(|p| matches!(p, AtomClass::Bin | AtomClass::Op | AtomClass::Rel | AtomClass::Open | AtomClass::Punct)) { AtomClass::Ord } else { c }
-}
-
-/// The other side of the rule: a binary demotes when what stands on its
-/// right is a relation, a closer or a punct — or nothing.
-fn demote_right(c: AtomClass, right: Option<AtomClass>) -> AtomClass {
-    if c == AtomClass::Bin && right.is_none_or(|n| matches!(n, AtomClass::Rel | AtomClass::Close | AtomClass::Punct)) { AtomClass::Ord } else { c }
-}
-
-/// No atom for the automatic inter-atom space: a space, or a style switch
-/// or a declaration font whose body holds no atom (empty, or spaces only).
-/// Such a switch is transparent wherever it stands: its neighbour on the
-/// other side, if any, spaces as if the switch were not there.
-fn no_atom(n: &Node) -> bool {
-    match n {
-        Node::Space(_) => true,
-        Node::Style(_, v) | Node::Font(_, v, true) => v.iter().all(no_atom),
-        _ => false,
-    }
-}
-
-/// The first (`Lead`) or last (`Trail`) atom of a list.
-fn edge_item(v: &[Node], side: Side) -> Option<&Node> {
-    match side {
-        Side::Lead => v.iter().find(|m| !no_atom(m)),
-        Side::Trail => v.iter().rev().find(|m| !no_atom(m)),
-    }
-}
-
-/// The atom on a node's edge — its first (`Lead`) or last (`Trail`) — seen
-/// through style switches and declaration fonts, spaces inside them skipped,
-/// at any nesting depth. Every other node kind — braced groups and
-/// argument-form fonts among them — stops the walk: it is the edge, one atom
-/// with its own class, as in TeX.
-fn edge_atom(mut n: &Node, side: Side) -> &Node {
-    loop {
-        n = match n {
-            Node::Style(_, v) | Node::Font(_, v, true) => match edge_item(v, side) {
-                Some(m) => m,
-                None => break,
-            },
-            _ => break,
-        };
-    }
-    n
-}
-
-/// The leading and trailing classes of a list's nodes, with TeX's rule that
-/// a binary operator with nothing to join is ordinary. Spaces, style
-/// switches and declaration fonts with no atom in the body are skipped over:
-/// they are no atoms (`no_atom`). A style switch or a declaration font is
-/// transparent to the automatic inter-atom space, as in TeX: it contributes
-/// the classes of the atoms the `edge_atom` walk reaches on its two sides,
-/// so the atoms on either side of the switch space as if the switch were not
-/// there. Every other node is one atom with its own class. `before` and
-/// `after` are the classes flanking the list when it is the body of a
-/// transparent wrapper: the list's edge atoms then see the list's neighbours
-/// as their own. Opaque lists (the top level, braced groups, arguments) pass
-/// `None`.
-fn classes(v: &[Node], before: Option<AtomClass>, after: Option<AtomClass>) -> (Vec<AtomClass>, Vec<AtomClass>) {
-    /// The class of the atom the edge walk reaches on one side of a node.
-    fn edge(n: &Node, side: Side) -> AtomClass {
+/// Unpacks style switches and declaration fonts, which are not atoms in TeX and leave the spacing around them alone.
+fn flatten<'n>(v: &'n [Node], st: MathStyle, out: &mut Vec<(&'n Node, MathStyle)>) {
+    for n in v {
         match n {
-            Node::Style(..) | Node::Font(_, _, true) => class_of(edge_atom(n, side)),
-            _ => class_of(n),
+            Node::Style(display, u) => flatten(u, MathStyle { display: *display, ..st }, out),
+            Node::Font(font, u, true) => flatten(u, MathStyle { font: *font, ..st }, out),
+            _ => out.push((n, st)),
         }
     }
-    /// The class of the atom beside a wrapper's edge atom inside the
-    /// wrapper: its second, or next-to-last, atom's matching edge. A switch
-    /// or declaration is always its list's last atom, so a body that holds
-    /// one atom holds only a nested wrapper, and the atom beside the edge
-    /// atom hides inside it, at any nesting depth.
-    fn sibling(u: &[Node], side: Side) -> Option<AtomClass> {
-        let atoms: Vec<&Node> = u.iter().filter(|m| !no_atom(m)).collect();
-        let next = match side {
-            Side::Lead => atoms.get(1),
-            Side::Trail => atoms.len().checked_sub(2).and_then(|p| atoms.get(p)),
-        };
-        match next {
-            Some(m) => Some(edge(m, side)),
-            None => match atoms.first() {
-                Some(Node::Style(_, w)) | Some(Node::Font(_, w, true)) => sibling(w, side),
-                _ => None,
-            },
+}
+
+/// Classes for a list, with TeX's rule that a binary operator with nothing to join is ordinary (`-x`, `(+`).
+/// Spaces are skipped over.
+fn classes(v: &[(&Node, MathStyle)]) -> Vec<AtomClass> {
+    let mut c: Vec<AtomClass> = v.iter().map(|(n, _)| class_of(n)).collect();
+    let idx: Vec<usize> = (0..v.len()).filter(|&i| !matches!(v[i].0, Node::Space(_))).collect();
+    for k in 0..idx.len() {
+        let prev = k.checked_sub(1).map(|p| c[idx[p]]);
+        if c[idx[k]] == AtomClass::Bin && prev.is_none_or(|p| matches!(p, AtomClass::Bin | AtomClass::Op | AtomClass::Rel | AtomClass::Open | AtomClass::Punct)) {
+            c[idx[k]] = AtomClass::Ord;
         }
     }
-    let mut lead: Vec<AtomClass> = v.iter().map(|n| edge(n, Side::Lead)).collect();
-    let mut trail: Vec<AtomClass> = v.iter().map(|n| edge(n, Side::Trail)).collect();
-    let idx: Vec<usize> = (0..v.len()).filter(|&i| !no_atom(&v[i])).collect();
-    // Left pass, then right pass, as in TeX: a wrapper's edge atom sees the
-    // atom beside it inside the wrapper, or the list's own neighbour.
-    let mut left = before;
-    for &i in &idx {
-        lead[i] = demote_left(lead[i], left);
-        let tleft = match &v[i] {
-            Node::Style(_, u) | Node::Font(_, u, true) => sibling(u, Side::Trail).or(left),
-            _ => left,
-        };
-        trail[i] = demote_left(trail[i], tleft);
-        left = Some(trail[i]);
+    for k in 0..idx.len() {
+        let next = idx.get(k + 1).map(|&j| c[j]);
+        if c[idx[k]] == AtomClass::Bin && next.is_none_or(|n| matches!(n, AtomClass::Rel | AtomClass::Close | AtomClass::Punct)) {
+            c[idx[k]] = AtomClass::Ord;
+        }
     }
-    for (k, &i) in idx.iter().enumerate() {
-        let right = idx.get(k + 1).map(|&j| lead[j]).or(after);
-        let lright = match &v[i] {
-            Node::Style(_, u) | Node::Font(_, u, true) => sibling(u, Side::Lead).or(right),
-            _ => right,
-        };
-        lead[i] = demote_right(lead[i], lright);
-        trail[i] = demote_right(trail[i], right);
-    }
-    (lead, trail)
+    c
 }
 
 /// A quadratic curve from `p0` to `p1` with control point `c`, as polyline points.
@@ -1144,35 +1048,20 @@ impl<'a> Layout<'a> {
         MBox { w, asc: 0.73 * st.size, desc: 0.22 * st.size, items: vec![MItem::Text { s: s.to_string(), f, x: 0.0, y: 0.0 }] }
     }
 
-    fn seq(&mut self, v: &[Node], st: MathStyle, before: Option<AtomClass>, after: Option<AtomClass>) -> MBox {
+    fn seq(&mut self, v: &[Node], st: MathStyle) -> MBox {
         let mut out = mbox();
-        // Style switches and declaration fonts are transparent to the
-        // automatic inter-atom space, as in TeX: `classes` sees through
-        // them, and their bodies lay out with the list's neighbours as their
-        // own, so the atoms on either side of a switch space as if the
-        // switch were not there.
-        let (lead, trail) = classes(v, before, after);
         let mut prev: Option<AtomClass> = None;
-        for (i, n) in v.iter().enumerate() {
-            // Spaces and empty style switches are no atoms: they take no
-            // automatic inter-atom space and leave `prev` untouched.
-            if !no_atom(n) {
+        let mut flat = vec![];
+        flatten(v, st, &mut flat);
+        for (&(n, st), cls) in flat.iter().zip(classes(&flat)) {
+            if !matches!(n, Node::Space(_)) {
                 if let Some(p) = prev {
-                    out.w += class_space(p, lead[i], st.script) * st.size;
+                    out.w += class_space(p, cls, st.script) * st.size;
                 }
-                let inner_before = prev.or(before);
-                let inner_after = (i + 1..v.len()).find(|&j| !no_atom(&v[j])).map(|j| lead[j]).or(after);
-                prev = Some(trail[i]);
-                let b = match n {
-                    Node::Style(d, u) => self.seq(u, MathStyle { display: *d, ..st }, inner_before, inner_after),
-                    Node::Font(f, u, true) => self.seq(u, MathStyle { font: *f, ..st }, inner_before, inner_after),
-                    _ => self.node(n, st),
-                };
-                append(&mut out, b, 0.0);
-            } else {
-                let b = self.node(n, st);
-                append(&mut out, b, 0.0);
+                prev = Some(cls);
             }
+            let b = self.node(n, st);
+            append(&mut out, b, 0.0);
         }
         out
     }
@@ -1203,9 +1092,9 @@ impl<'a> Layout<'a> {
                 // \mathbf is upright, as MathJax draws it.
                 self.text(&out, st, bold, false)
             }
-            Node::Group(v) => self.seq(v, st, None, None),
-            Node::Font(f, v, _) => self.seq(v, MathStyle { font: *f, ..st }, None, None),
-            Node::Style(d, v) => self.seq(v, MathStyle { display: *d, ..st }, None, None),
+            Node::Group(v) => self.seq(v, st),
+            Node::Font(f, v, _) => self.seq(v, MathStyle { font: *f, ..st }),
+            Node::Style(d, v) => self.seq(v, MathStyle { display: *d, ..st }),
             Node::Class(_, b) => self.node(b, st),
             Node::Text(s) => {
                 let mut b = self.text(s, MathStyle { font: 0, ..st }, matches!(st.font, 1 | 4), st.font == 5);
@@ -1329,7 +1218,7 @@ impl<'a> Layout<'a> {
                 b
             }
             Node::Delim(l, r, body) => {
-                let b = self.seq(body, st, None, None);
+                let b = self.seq(body, st);
                 let h = (b.asc + b.desc).max(st.size * 1.0);
                 let mut out = mbox();
                 let big = h > st.size * 1.25;
@@ -1553,9 +1442,9 @@ impl<'a> Layout<'a> {
                 let b = if aligned && c % 2 == 1 {
                     let mut v = vec![Node::Group(vec![])];
                     v.extend(cell.iter().cloned());
-                    self.seq(&v, cs, None, None)
+                    self.seq(&v, cs)
                 } else {
-                    self.seq(cell, cs, None, None)
+                    self.seq(cell, cs)
                 };
                 colw[c] = colw[c].max(b.w);
                 row.push(b);
@@ -1622,7 +1511,7 @@ impl<'a> Layout<'a> {
 pub fn layout(fonts: &mut Fonts, tex: &str, size: f32, display: bool) -> MBox {
     let nodes = parse_all(tex);
     let mut l = Layout { fonts };
-    let mut b = l.seq(&nodes, MathStyle { size, display, script: false, font: 255 }, None, None);
+    let mut b = l.seq(&nodes, MathStyle { size, display, script: false, font: 255 });
     b.asc = b.asc.max(0.8 * size);
     b.desc = b.desc.max(0.25 * size);
     b
@@ -1634,18 +1523,12 @@ mod tests {
 
     #[test]
     fn style_switches_keep_the_atom_classes_around_them() {
-        // A style switch or a font declaration is no atom, as in TeX: it
-        // never changes the classes of the atoms around it, so the gaps are
-        // the ones the atoms alone would take.
         let mut fonts = Fonts::new();
         let w = |fonts: &mut Fonts, tex: &str| layout(fonts, tex, 16.0, false).w;
         assert!((w(&mut fonts, "a\\textstyle+b") - w(&mut fonts, "a+b")).abs() < 1e-3);
         assert!((w(&mut fonts, "a\\textstyle=b") - w(&mut fonts, "a=b")).abs() < 1e-3);
-        // A switch nested in a switch is transparent all the way down.
         assert!((w(&mut fonts, "a\\textstyle\\displaystyle+b") - w(&mut fonts, "a+b")).abs() < 1e-3);
-        // A declaration font sets its own glyphs, so only the gaps can
-        // compare: the space the `+` adds over the atoms' own widths is the
-        // space it adds without the declaration.
+        // `\rm` changes the glyph widths, so compare only the space the `+` adds.
         let with = w(&mut fonts, "a\\rm+b") - w(&mut fonts, "a\\rm b");
         let plain = w(&mut fonts, "a+b") - w(&mut fonts, "a b");
         assert!((with - plain).abs() < 1e-3);
