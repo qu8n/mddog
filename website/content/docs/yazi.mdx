@@ -15,22 +15,34 @@ The mddog plugin for [yazi](https://yazi-rs.github.io) shows a Markdown file in 
    ```lua
    local M = {}
 
+   local function macos_theme()
+   	if ya.target_os() ~= "macos" then
+   		return nil
+   	end
+   	local output = Command("defaults"):arg({ "read", "-g", "AppleInterfaceStyle" }):output()
+   	return output and output.stdout:match("^Dark") and "dark" or "light"
+   end
+
    function M:peek(job)
    	local cache = ya.file_cache(job)
    	if not cache then
    		return
    	end
-   	cache = Url(string.format("%s-%dx%d-%d", tostring(cache), job.area.w, job.area.h, job.skip))
+   	local theme = macos_theme()
+   	cache = Url(string.format("%s-%dx%d-%d%s", tostring(cache), job.area.w, job.area.h, job.skip, theme and "-" .. theme or ""))
    	if not fs.cha(cache) then
-   		local output, err = Command("mdd")
-   			:arg({
-   				"--render", tostring(cache),
-   				"--cols", tostring(job.area.w),
-   				"--rows", tostring(job.area.h),
-   				"--scroll", tostring(job.skip),
-   				tostring(job.file.path),
-   			})
-   			:output()
+   		local args = {
+   			"--render", tostring(cache),
+   			"--cols", tostring(job.area.w),
+   			"--rows", tostring(job.area.h),
+   			"--scroll", tostring(job.skip),
+   		}
+   		if theme then
+   			args[#args + 1] = "--theme"
+   			args[#args + 1] = theme
+   		end
+   		args[#args + 1] = tostring(job.file.path)
+   		local output, err = Command("mdd"):arg(args):output()
    		if not output then
    			return ya.preview_widget(job, Err("Failed to start `mdd`, error: %s", err))
    		elseif not output.status.success then
