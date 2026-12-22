@@ -14,7 +14,7 @@ doc = os.path.join(d, "doc.md")
 shutil.copy(os.path.join(os.path.dirname(__file__), "..", "..", "fixtures", "gfm.md"), doc)
 trace = os.path.join(d, "trace.log")
 editor = os.path.abspath(os.path.join(os.path.dirname(__file__), "add40.py")) if mode == "script" else "nvim -u NONE -i NONE"
-run(f"clear; EDITOR='{editor}' MDDOG_TRACE={trace} {BIN} {doc}")
+run(f"clear; VISUAL= EDITOR='{editor}' MDDOG_TRACE={trace} {BIN} {doc}")
 wait(lambda: views(trace))
 keys("d")
 keys("d")

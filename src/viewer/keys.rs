@@ -383,7 +383,7 @@ pub const SECTIONS: &[Section] = &[
         name: "Other",
         rows: &[
             cmd(Cmd::FilePicker, &[], "Fuzzy file picker for Markdowns in the current repo or directory"),
-            cmd(Cmd::Edit, &[], "Edit in $EDITOR (vi if unset) and reload"),
+            cmd(Cmd::Edit, &[], "Edit in $VISUAL or $EDITOR (vi if unset) and reload"),
             cmd(Cmd::CopySource, &[], "Copy the entire Markdown source"),
             cmd(Cmd::LinkLabels, &[], "Activate this then type a label to 'click' on a link or button on the page without using your mouse"),
             cmd(Cmd::ToggleWrap, &[], "Wrap long code lines"),

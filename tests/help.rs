@@ -136,6 +136,7 @@ fn start_sized(exe: &std::path::Path, args: &[&str], dir: Option<&std::path::Pat
         .env_remove("HC_TERMINAL_ID")
         // iTerm2 sets it, and behind an unknown XTVERSION answer it names the terminal that opens links.
         .env_remove("LC_TERMINAL")
+        .env_remove("VISUAL")
         .env_remove("MDDOG_SCALE")
         .env_remove("MDDOG_DISPLAY_SCALE")
         .envs(env.iter().copied())
@@ -378,6 +379,24 @@ fn ctrl_c_in_the_editor_keeps_the_viewer() {
     let quit = exits_within(&mut child, LIMIT);
     let _ = child.kill();
     assert_eq!(quit, Some(true));
+}
+
+#[test]
+fn visual_wins_over_editor() {
+    let dir = scratch("visual");
+    let file = dir.join("a.md");
+    std::fs::write(&file, "# One\n").unwrap();
+    let env = [("XDG_CONFIG_HOME", dir.to_str().unwrap()), ("VISUAL", "sh -c 'echo visual >> \"$0\"'"), ("EDITOR", "sh -c 'echo editor >> \"$0\"'")];
+    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &env);
+    wait_for(&out, 0, b"a=p,");
+    tty.write_all(b"e").unwrap();
+    wait_for(&out, 0, b"Reloaded");
+    tty.write_all(b"q").unwrap();
+    let _ = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let text = std::fs::read_to_string(&file).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(text, "# One\nvisual\n");
 }
 
 #[test]

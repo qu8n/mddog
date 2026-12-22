@@ -558,8 +558,8 @@ mod tests {
         let text = |m: &Keymap| help_lines(80, m).iter().map(|l| l.iter().map(|(_, t, _)| t.as_str()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>();
         let lines = text(&map);
         assert!(lines.iter().any(|l| l.starts_with("b ") && l.ends_with("Up a screen")), "{lines:?}");
-        assert!(!lines.iter().any(|l| l.contains("Edit in $EDITOR")));
-        assert!(text(&Keymap::default()).iter().any(|l| l.contains("Edit in $EDITOR")));
+        assert!(!lines.iter().any(|l| l.contains("Edit in $VISUAL")));
+        assert!(text(&Keymap::default()).iter().any(|l| l.contains("Edit in $VISUAL")));
     }
 
     #[test]
