@@ -2,7 +2,6 @@
 
 //! Search, links, anchors, selection, hover, presses and wide blocks, through the engine calls the viewer makes.
 //! Points on the page come from search rects and the layout, so the tests don't depend on exact pixels.
-//! `docs/behavior.md` names these tests.
 
 use mddog::render::engine::{Engine, Pointer, Press, Rect, Select};
 
