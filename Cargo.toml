@@ -11,7 +11,7 @@ documentation = "https://mddog.dev/docs"
 readme = "README.md"
 keywords = ["markdown", "terminal", "viewer", "mermaid", "tui"]
 categories = ["command-line-utilities", "text-processing"]
-include = ["/src", "/build.rs", "/assets/textmate", "/assets/themes", "/config.example.toml", "/LICENSE", "/README.md"]
+include = ["/src", "/build.rs", "/assets/textmate", "/assets/themes", "/config.example.toml", "/LICENSE", "/NOTICE", "/README.md"]
 
 [package.metadata.binstall]
 pkg-fmt = "tgz"

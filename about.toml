@@ -1,0 +1,101 @@
+accepted = ["MIT", "Apache-2.0", "BSD-2-Clause", "BSD-3-Clause", "ISC", "Zlib", "CC0-1.0", "MPL-2.0", "CDLA-Permissive-2.0", "Unicode-3.0"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "aarch64-unknown-linux-musl", "x86_64-unknown-linux-musl"]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+
+# These crates are published without their license file, or carry another project's code under its own license.
+# If a checksum stops matching after an update, cargo-about falls back to a blank template, and licenses.sh fails.
+[harfrust.clarify]
+license = "MIT"
+[[harfrust.clarify.git]]
+path = "LICENSE"
+checksum = "3a7c3f0b887abb7c638faf022d29257418458614c6724b120ceeffb279f9c7d2"
+
+[irosashi.clarify]
+license = "MIT"
+[[irosashi.clarify.git]]
+path = "LICENSE"
+checksum = "8114d70a950f74af3299046bd99c0b33a8feb501c6889ab412f4df2e3110606f"
+
+[objc2.clarify]
+license = "MIT"
+[[objc2.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[objc2-encode.clarify]
+license = "MIT"
+[[objc2-encode.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[objc2-foundation.clarify]
+license = "MIT"
+[[objc2-foundation.clarify.git]]
+path = "LICENSE.md"
+checksum = "7f976f7e9cb2d87df7230606feb932c3f21ac0e664045a775b600046ff850c54"
+
+[tree-sitter-html.clarify]
+license = "MIT"
+[[tree-sitter-html.clarify.git]]
+path = "LICENSE"
+checksum = "2e0110e07abef7c2548b26ec9d6969775617ca539a0dc8dbeeb14d6452c711d1"
+
+[tree-sitter-ruby.clarify]
+license = "MIT"
+[[tree-sitter-ruby.clarify.git]]
+path = "LICENSE"
+checksum = "ee006f02a3d856df282e409be2a86e24a65bb573a98b9c28343771141351bb6b"
+
+[tree-sitter-typescript.clarify]
+license = "MIT"
+[[tree-sitter-typescript.clarify.git]]
+path = "LICENSE"
+checksum = "49bf33cf78ef5897e4e161ce1517df7de1ae5042a65b6bcfd44401e0fc606559"
+
+[libwebp-sys.clarify]
+license = "BSD-3-Clause"
+[[libwebp-sys.clarify.files]]
+path = "vendor/COPYING"
+checksum = "5aec868f669e384a22372a4e8a1a6cd7d44c64cd451f960ca69cc170d1e13acf"
+
+[libm.clarify]
+license = "MIT"
+[[libm.clarify.files]]
+path = "LICENSE.txt"
+checksum = "3823dda7cf046602f4b4e77ec8e227863dc4736037cc85bb33d9f19febe16bb7"
+
+[tree-sitter.clarify]
+license = "MIT AND Unicode-3.0"
+[[tree-sitter.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "c5cfb43042b6b72045f4ba997834d0a7786d2793d91680868b5815b39f14fc78"
+[[tree-sitter.clarify.files]]
+path = "src/unicode/LICENSE"
+license = "Unicode-3.0"
+checksum = "6a18c5fac70d7860b57f5b72b4e2c9a1ba6b3d2741eef7ff9767c5379364f10d"
+
+[ferroni.clarify]
+license = "BSD-2-Clause"
+[[ferroni.clarify.files]]
+path = "LICENSE"
+checksum = "ee5d78b28fa9b217fbc660aba3676a63294538c776853a34dcdfbb633d5a7026"
+
+[regex-syntax.clarify]
+license = "MIT AND Unicode-3.0"
+[[regex-syntax.clarify.files]]
+path = "LICENSE-MIT"
+license = "MIT"
+checksum = "6485b8ed310d3f0340bf1ad1f47645069ce4069dcc6bb46c7d5c6faf41de1fdb"
+[[regex-syntax.clarify.files]]
+path = "src/unicode_tables/LICENSE-UNICODE"
+license = "Unicode-3.0"
+checksum = "74db5baf44a41b1000312c673544b3374e4198af5605c7f9080a402cec42cfa3"
+
+# Without this, cargo-about also lists the licenses in fixtures/, which releases don't contain.
+[mddog.clarify]
+license = "MIT"
+[[mddog.clarify.files]]
+path = "LICENSE"
+checksum = "30c5c6791b321d00ab79f1acc16cf45e970f19ca47df93e90ac83dd09b5052bd"

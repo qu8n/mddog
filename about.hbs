@@ -1,0 +1,15 @@
+THIRD-PARTY LICENSES
+
+mdd is built from the Rust crates below. Some are only in the macOS or the Linux build.
+The source of each one is at the link next to its name.
+{{#each licenses}}
+
+================================================================================
+{{{name}}}
+
+{{#each used_by}}
+  {{{crate.name}}} {{{crate.version}}} <https://crates.io/crates/{{{crate.name}}}/{{{crate.version}}}>
+{{/each}}
+--------------------------------------------------------------------------------
+{{{text}}}
+{{/each}}

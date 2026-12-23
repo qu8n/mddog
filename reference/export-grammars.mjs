@@ -46,6 +46,8 @@ for (const [scope, g] of seen) {
   aliases[scope] = [...new Set([...(g.names || []), ...(g.extensions || []).map((e) => e.replace(/^\./, ''))])].map((s) => s.toLowerCase());
 }
 fs.writeFileSync(path.join(out, 'aliases.json'), JSON.stringify(aliases));
+fs.copyFileSync('node_modules/@wooorm/starry-night/notice', path.join(out, 'NOTICE'));
+fs.copyFileSync('node_modules/@wooorm/starry-night/license', path.join(out, 'LICENSE.starry-night'));
 const { classes } = await import('./node_modules/@wooorm/starry-night/lib/theme.js');
 const scopes = {};
 for (const s of theme.settings) {

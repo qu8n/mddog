@@ -84,7 +84,7 @@ mddog follows [semver](https://semver.org). A change that breaks a config key or
 
 ## Releasing
 
-You need `brew install cargo-release git-cliff` and a crates.io token from `cargo login`.
+You need `brew install cargo-about cargo-release git-cliff` and a crates.io token from `cargo login`.
 
 1. On a clean `main`, run `./release.sh`. It picks the version from the commits and shows what it will do without changing anything.
 2. Run `./release.sh --execute`. It publishes the crate, then pushes the release commit and the tag. The tag starts the workflow that builds and publishes the binaries.
