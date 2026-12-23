@@ -34,6 +34,10 @@ impl Tile {
         Tile { top, height, post, id: 0, bytes: 0, resident: false, stale: vec![], dirty: vec![], bands: vec![] }
     }
 
+    fn mid(&self) -> u32 {
+        self.top + self.height / 2
+    }
+
     fn release(&mut self) -> (Vec<u32>, usize) {
         let ids = self.resident.then_some(self.id).into_iter().chain(self.bands.drain(..).map(|b| b.id)).collect();
         let bytes = if self.resident { self.bytes } else { 0 };
@@ -52,9 +56,15 @@ pub struct View {
     pub width: u32,
 }
 
+impl View {
+    pub fn mid(&self) -> u32 {
+        self.scroll_px.midpoint(self.bottom)
+    }
+}
+
 pub struct Batch<'a> {
     pub keep: &'a [usize],
-    pub scroll_px: u32,
+    pub mid: u32,
     pub snap: &'a mut dyn FnMut(u32, u32) -> Option<Pixels>,
     pub bytes: Vec<u8>,
     pub cmds: String,
@@ -299,7 +309,7 @@ impl Cache {
     fn send(&mut self, top: u32, height: u32, tag: &str, b: &mut Batch) -> Option<(u32, usize)> {
         let bmp = (b.snap)(top, height)?;
         let need = bmp.rgba.len();
-        self.evict_for(need, b.keep, b.scroll_px, &mut b.cmds);
+        self.evict_for(need, b.keep, b.mid, &mut b.cmds);
         let id = self.next_id;
         self.next_id = match self.next_id.wrapping_add(1) {
             0 | kitty::END_CHECK => 1,
@@ -315,9 +325,9 @@ impl Cache {
         Some((id, need))
     }
 
-    fn evict_for(&mut self, need: usize, keep: &[usize], scroll_px: u32, out: &mut String) {
+    fn evict_for(&mut self, need: usize, keep: &[usize], mid: u32, out: &mut String) {
         while self.resident + need > self.storage_limit {
-            let far = (0..self.tiles.len()).filter(|i| self.tiles[*i].resident && !keep.contains(i)).max_by_key(|&i| (i64::from(self.tiles[i].top) - i64::from(scroll_px)).unsigned_abs());
+            let far = (0..self.tiles.len()).filter(|i| self.tiles[*i].resident && !keep.contains(i)).max_by_key(|&i| self.tiles[i].mid().abs_diff(mid));
             let Some(i) = far else { break };
             let (ids, bytes) = self.tiles[i].release();
             for id in ids {
@@ -359,9 +369,9 @@ impl Cache {
         tiles.iter().map(|&i| need(&self.tiles[i])).sum::<usize>() <= self.storage_limit
     }
 
-    pub fn prefetch(&self, scroll_px: u32, width: u32) -> Option<usize> {
-        let tiles: Vec<(u32, bool, usize)> = self.tiles.iter().map(|t| (t.top, t.resident, (width * (t.height + t.post) * 4) as usize)).collect();
-        prefetch_pick(&tiles, scroll_px, self.resident, self.storage_limit)
+    pub fn prefetch(&self, keep: &[usize], mid: u32, width: u32) -> Option<usize> {
+        let tiles: Vec<(u32, bool, usize)> = self.tiles.iter().map(|t| (t.mid(), t.resident, if t.resident { t.bytes } else { (width * (t.height + t.post) * 4) as usize })).collect();
+        prefetch_pick(&tiles, keep, mid, self.resident, self.storage_limit)
     }
 }
 
@@ -399,9 +409,12 @@ fn join_bands(dirty: &[(u32, u32)], bands: &[(u32, u32)]) -> (Vec<(u32, u32)>, V
     (spans, gone)
 }
 
-fn prefetch_pick(tiles: &[(u32, bool, usize)], scroll_px: u32, resident: usize, storage_limit: usize) -> Option<usize> {
-    let i = (0..tiles.len()).filter(|&i| !tiles[i].1).min_by_key(|&i| (i64::from(tiles[i].0) - i64::from(scroll_px)).unsigned_abs())?;
-    (resident + tiles[i].2 <= storage_limit).then_some(i)
+/// Counts only tiles farther from `mid` than the new one as room to free, or two tiles could swap forever.
+fn prefetch_pick(tiles: &[(u32, bool, usize)], keep: &[usize], mid: u32, resident: usize, storage_limit: usize) -> Option<usize> {
+    let i = (0..tiles.len()).filter(|&i| !tiles[i].1).min_by_key(|&i| tiles[i].0.abs_diff(mid))?;
+    let away = tiles[i].0.abs_diff(mid);
+    let farther: usize = tiles.iter().enumerate().filter(|(k, t)| t.1 && !keep.contains(k) && t.0.abs_diff(mid) > away).map(|(_, t)| t.2).sum();
+    (resident - farther + tiles[i].2 <= storage_limit).then_some(i)
 }
 
 #[cfg(test)]
@@ -419,8 +432,8 @@ mod tests {
         c
     }
 
-    fn upload(c: &mut Cache, i: usize, keep: &[usize], scroll_px: u32) -> String {
-        let mut b = Batch { keep, scroll_px, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
+    fn upload(c: &mut Cache, i: usize, keep: &[usize], mid: u32) -> String {
+        let mut b = Batch { keep, mid, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
         assert!(c.upload(i, &mut b));
         b.cmds
     }
@@ -452,7 +465,7 @@ mod tests {
         upload(&mut c, 0, &[], 0);
         c.invalidate(45, 55);
         assert_eq!(c.plan_bands(&[0], false, 0, 10, &mut String::new()), vec![(0, 40, 20)]);
-        let mut b = Batch { keep: &[0], scroll_px: 0, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
+        let mut b = Batch { keep: &[0], mid: 0, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
         c.upload_band(0, 40, 20, &mut b);
         assert!(c.has_bands() && c.resident() == 600, "{}", c.resident());
         c.fold();
@@ -561,7 +574,7 @@ mod tests {
         c.invalidate(130, 135);
         let todo = c.plan_bands(&[1], false, 0, 10, &mut String::new());
         assert_eq!(todo, vec![(1, 130, 10)]);
-        let mut b = Batch { keep: &[1], scroll_px: 100, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
+        let mut b = Batch { keep: &[1], mid: 100, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
         c.upload_band(1, 130, 10, &mut b);
         let v = view(104);
         let mut out = String::new();
@@ -578,18 +591,43 @@ mod tests {
         assert_eq!(join_bands(&[], &[(0, 76)]), (vec![], vec![]));
     }
 
-    #[test]
-    fn prefetch_picks_nearest_missing() {
-        assert_eq!(prefetch_pick(&[(0, true, 10), (100, false, 10), (200, false, 10)], 190, 0, 100), Some(2));
+    fn row(mids: &[u32], held: &[usize]) -> Vec<(u32, bool, usize)> {
+        mids.iter().enumerate().map(|(i, &m)| (m, held.contains(&i), 10)).collect()
     }
 
     #[test]
-    fn prefetch_none_when_nearest_does_not_fit() {
-        assert_eq!(prefetch_pick(&[(0, true, 10), (100, false, 10), (200, false, 10)], 190, 95, 100), None);
+    fn prefetch_picks_nearest_missing() {
+        assert_eq!(prefetch_pick(&row(&[0, 100, 200], &[0]), &[], 190, 10, 100), Some(2));
     }
 
     #[test]
     fn prefetch_none_when_all_resident() {
-        assert_eq!(prefetch_pick(&[(0, true, 10), (100, true, 10)], 0, 20, 100), None);
+        assert_eq!(prefetch_pick(&row(&[0, 100], &[0, 1]), &[], 0, 20, 100), None);
+    }
+
+    #[test]
+    fn a_full_cache_prefetches_only_what_is_nearer_than_what_it_drops() {
+        let mids = [0, 100, 200, 300, 400];
+        assert_eq!(prefetch_pick(&row(&mids, &[0, 1, 2]), &[2], 210, 30, 30), Some(3));
+        assert_eq!(prefetch_pick(&row(&mids, &[1, 2, 3]), &[2], 210, 30, 30), None);
+        assert_eq!(prefetch_pick(&row(&mids, &[0, 1, 2]), &[0, 1, 2], 210, 30, 30), None, "tiles in view stay");
+    }
+
+    #[test]
+    fn a_full_cache_follows_the_view_and_then_rests() {
+        let mut c = Cache::new(1320, false, Medium::Direct, 1);
+        c.retile(&mut String::new(), 0, 1000, 100, 10);
+        for (scroll, want) in [(0, [0, 1, 2]), (400, [3, 4, 5]), (700, [6, 7, 8]), (400, [3, 4, 5])] {
+            let v = view(scroll);
+            let vis = c.visible(&v);
+            let mut sent = 0;
+            while let Some(i) = c.prefetch(&vis, v.mid(), 1) {
+                upload(&mut c, i, &vis, v.mid());
+                assert!(c.resident() <= 1320);
+                sent += 1;
+                assert!(sent <= 3, "tiles swap forever at {scroll}");
+            }
+            assert_eq!((0..10).filter(|&i| c.is_resident(i)).collect::<Vec<_>>(), want, "at {scroll}");
+        }
     }
 }

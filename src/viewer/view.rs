@@ -2064,7 +2064,7 @@ impl Viewer {
         let mut snap = snapper(&self.engine, self.scale);
         let first = !keep.is_empty();
         keep.extend(&vis);
-        let mut b = Batch { keep: &keep, scroll_px: v.scroll_px, snap: &mut snap, bytes: Vec::new(), cmds: frees };
+        let mut b = Batch { keep: &keep, mid: v.mid(), snap: &mut snap, bytes: Vec::new(), cmds: frees };
         for &i in &keep {
             if !self.cache.is_resident(i) {
                 self.cache.upload(i, &mut b);
@@ -2239,9 +2239,9 @@ impl Viewer {
     }
 
     /// Sends the tiles `todo` now, keeping `keep` from eviction.
-    fn send_tiles(&mut self, todo: &[usize], keep: &[usize], scroll_px: u32) {
+    fn send_tiles(&mut self, todo: &[usize], keep: &[usize], mid: u32) {
         let mut snap = snapper(&self.engine, self.scale);
-        let mut b = Batch { keep, scroll_px, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
+        let mut b = Batch { keep, mid, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
         let mut sent = false;
         for &i in todo {
             sent |= self.cache.upload(i, &mut b);
@@ -2313,7 +2313,7 @@ impl Viewer {
         if let Some(i) = self.prefetch_target() {
             let v = self.view();
             let vis = self.cache.visible(&v);
-            self.send_tiles(&[i], &vis, v.scroll_px);
+            self.send_tiles(&[i], &vis, v.mid());
         }
     }
 
@@ -2321,7 +2321,8 @@ impl Viewer {
         if self.app.help || self.listing || self.glide.is_some() {
             return None;
         }
-        self.cache.prefetch(self.scroll_px(), u32::from(self.img_cols) * self.cell_w)
+        let v = self.view();
+        self.cache.prefetch(&self.cache.visible(&v), v.mid(), v.width)
     }
 
     fn relayout(&mut self) {
