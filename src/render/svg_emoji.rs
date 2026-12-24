@@ -938,6 +938,8 @@ mod tests {
     /// Chinese is left to right, and a gap must be too.
     #[test]
     fn a_gap_has_the_direction_of_what_it_is_for() {
+        // A Linux machine can have no Chinese font.
+        let in_a_font = |s: &str| glyphs(&svg(&format!("<text>{s}</text>"))).iter().all(|g| g.id != 0);
         for (s, want) in [
             ("עברית 中文 שלום", "תירבע 中文 םולש"),
             ("שלום 世界 3.5", "םולש 世界 3.5"),
@@ -964,7 +966,7 @@ mod tests {
                 g.retain(|g| !g.text.contains(['\u{2067}', '\u{2069}', '\u{202e}', '\u{202c}']));
                 g.sort_by(|a, b| a.x.total_cmp(&b.x));
                 assert_eq!(joined(&g), want, "{s} {spacing}");
-                assert!(g.iter().all(|g| g.id != 0), "{s} {spacing}: a box");
+                assert!(g.iter().all(|g| g.id != 0 || !in_a_font(&g.text)), "{s} {spacing}: a box");
             }
         }
         let x = |body: &str, c: &str| glyphs(&svg(body)).iter().filter(|g| g.text == c).map(|g| g.x).collect::<Vec<_>>();
