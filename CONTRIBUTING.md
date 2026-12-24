@@ -47,7 +47,7 @@ After you change how mddog draws, scrolls, or detects a terminal, test it by han
 The renderer differs on macOS and Linux. To run the suite on Linux from a Mac:
 
 ```sh
-docker run --rm --shm-size=2g -v "$PWD":/src -w /src rust:1-bookworm sh -c 'apt-get update && apt-get install -y fontconfig fonts-noto-core fonts-noto-mono fonts-dejavu fonts-stix && cargo test'
+docker run --rm --shm-size=2g -v "$PWD":/src -w /src rust:1-bookworm sh -c 'apt-get update && apt-get install -y fontconfig fonts-noto-core fonts-noto-mono fonts-noto-color-emoji fonts-dejavu fonts-stix && cargo test'
 ```
 
 The pty tests need the bigger `--shm-size`, and the render tests need the fonts.
@@ -89,7 +89,8 @@ mddog follows [semver](https://semver.org). A change that breaks a config key or
 
 You need `brew install cargo-about cargo-release git-cliff` and a crates.io token from `cargo login`.
 
-1. On a clean `main`, run `./release.sh`. It picks the version from the commits and shows what it will do without changing anything.
-2. Run `./release.sh --execute`. It publishes the crate, then pushes the release commit and the tag. The tag starts the workflow that builds and publishes the binaries.
+1. Push `main` and wait for its Linux checks to pass. `./release.sh` runs the checks on your machine only, so a Mac never tests the Linux code.
+2. On a clean `main`, run `./release.sh`. It picks the version from the commits and shows what it will do without changing anything.
+3. Run `./release.sh --execute`. It publishes the crate, then pushes the release commit and the tag. The tag starts the workflow that builds and publishes the binaries.
 
 Homebrew picks up the new version on its own.

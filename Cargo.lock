@@ -877,6 +877,8 @@ dependencies = [
  "sha2",
  "signal-hook",
  "similar",
+ "simplecss",
+ "skrifa 0.44.0",
  "swash",
  "tiny-skia",
  "toml",
@@ -893,6 +895,7 @@ dependencies = [
  "tree-sitter-rust",
  "tree-sitter-typescript",
  "unicode-bidi",
+ "unicode-properties",
  "unicode-segmentation",
  "unicode-width",
  "ureq",
@@ -2023,6 +2026,12 @@ name = "unicode-linebreak"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b09c83c3c29d37506a3e260c08c03743a6bb66a9cd432c6934ab501a190571f"
+
+[[package]]
+name = "unicode-properties"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "993ad287eb20e8ba755312801cfe1413e0f25d604075863acaddca10b04c1833"
 
 [[package]]
 name = "unicode-script"

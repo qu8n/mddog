@@ -267,11 +267,22 @@ unsafe extern "C" {
     ) -> core_text::font::CTFontRef;
 }
 
-pub fn fallback_font(c: char) -> Option<(Vec<std::path::PathBuf>, String)> {
-    fallback_font_for(c, &preferred_languages())
+type FontFiles = (Vec<std::path::PathBuf>, String);
+
+pub fn fallback_font(c: char) -> Option<FontFiles> {
+    static FOUND: std::sync::Mutex<Vec<(char, Option<FontFiles>)>> = std::sync::Mutex::new(vec![]);
+    let mut found = FOUND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    match found.binary_search_by_key(&c, |f| f.0) {
+        Ok(i) => found[i].1.clone(),
+        Err(i) => {
+            let font = fallback_font_for(c, &preferred_languages());
+            found.insert(i, (c, font.clone()));
+            font
+        }
+    }
 }
 
-fn fallback_font_for(c: char, langs: &[String]) -> Option<(Vec<std::path::PathBuf>, String)> {
+fn fallback_font_for(c: char, langs: &[String]) -> Option<FontFiles> {
     let base = new_ui_font_for_language(2, 16.0, None);
     let mut units = [0u16; 2];
     let units = c.encode_utf16(&mut units);
@@ -287,13 +298,16 @@ fn fallback_font_for(c: char, langs: &[String]) -> Option<(Vec<std::path::PathBu
     };
     let named = |names: Vec<&'static str>| names.into_iter().filter_map(|n| new_from_name(n, 16.0).ok()).collect::<Vec<_>>();
     let preferred = if cjk(c) { named(language_fonts(langs)) } else { vec![] };
-    let f = preferred
-        .into_iter()
-        .chain(std::iter::once(first))
-        .chain(cascade.iter().map(|d| core_text::font::new_from_descriptor(&d, 16.0)))
-        .chain(named(cjk_order(langs)))
-        .filter(|f| outlined(f) && covers(f) && !f.family_name().contains("LastResort"))
-        .find(|f| f.url().and_then(|u| u.to_path()).is_some())?;
+    let find = |letters: bool| {
+        let cascade = cascade.iter().map(|d| core_text::font::new_from_descriptor(&d, 16.0));
+        let fonts = preferred.iter().cloned().chain([first.clone()]).chain(cascade).chain(named(cjk_order(langs)));
+        fonts
+            .filter(|f| !(letters && f.family_name().contains("Symbols")))
+            .filter(|f| outlined(f) && covers(f) && !f.family_name().contains("LastResort"))
+            .find(|f| f.url().and_then(|u| u.to_path()).is_some())
+    };
+    // CoreText offers a symbol font for a lone "ひ" or "！", which looks unlike the letters beside it.
+    let f = cjk(c).then(|| find(true)).flatten().or_else(|| find(false))?;
     let family = f.family_name();
     let mut files: Vec<std::path::PathBuf> =
         core_text::font_collection::create_for_family(&family).and_then(|c| c.get_descriptors()).map(|ds| ds.iter().filter_map(|d| d.font_path()).collect()).unwrap_or_default();
@@ -316,10 +330,6 @@ pub fn has_char(post_script_name: &str, c: char) -> bool {
     let mut glyphs = [0u16; 2];
     // SAFETY: both buffers hold `units.len()` entries.
     unsafe { f.get_glyphs_for_characters(units.as_ptr(), glyphs.as_mut_ptr(), units.len() as isize) }
-}
-
-pub fn cjk(c: char) -> bool {
-    matches!(c as u32, 0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
 }
 
 fn preferred_languages() -> Vec<String> {

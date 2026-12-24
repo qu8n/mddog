@@ -46,7 +46,10 @@ for (const [scope, g] of seen) {
   aliases[scope] = [...new Set([...(g.names || []), ...(g.extensions || []).map((e) => e.replace(/^\./, ''))])].map((s) => s.toLowerCase());
 }
 fs.writeFileSync(path.join(out, 'aliases.json'), JSON.stringify(aliases));
-fs.copyFileSync('node_modules/@wooorm/starry-night/notice', path.join(out, 'NOTICE'));
+// starry-night lists the licenses of every grammar it has, and most of those aren't exported here.
+const [intro, ...sections] = fs.readFileSync('node_modules/@wooorm/starry-night/notice', 'utf8').split(/^(?=={100,}\n)/m);
+const used = sections.filter((s) => [...s.split('\n')[1].matchAll(/lang\/(.+?)\.js(?=,|$)/g)].some((m) => seen.has(m[1])));
+fs.writeFileSync(path.join(out, 'NOTICE'), intro + used.join(''));
 fs.copyFileSync('node_modules/@wooorm/starry-night/license', path.join(out, 'LICENSE.starry-night'));
 const { classes } = await import('./node_modules/@wooorm/starry-night/lib/theme.js');
 const scopes = {};

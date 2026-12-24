@@ -10,6 +10,7 @@ mddog's own code is under the MIT license in LICENSE. It also contains the work 
   - source.js.regexp and source.jsdoc: from atom/language-javascript, listed there under source.js.
   - source.sassdoc: from atom/language-sass, listed there under source.css.scss.
   - source.regexp.raku: from perl6/atom-language-perl6, listed there under source.raku.
+  - source.terraform: a copy of source.hcl, from hashicorp/syntax, listed there under source.hcl.
 - Rust crates: release downloads list them, with their licenses, in THIRD-PARTY-LICENSES. The objc2 crates are
   published without the text of their license, so it is in this file.
 

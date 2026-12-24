@@ -2,7 +2,7 @@
 #[cfg(target_os = "macos")]
 mod coretext;
 #[cfg(target_os = "macos")]
-pub use coretext::{Fonts, cjk, fallback_font, has_char};
+pub use coretext::{Fonts, fallback_font, has_char};
 #[cfg(target_os = "macos")]
 pub fn warm() {}
 #[cfg(target_os = "macos")]
@@ -18,10 +18,33 @@ mod colr;
 #[cfg(not(target_os = "macos"))]
 mod cosmic;
 #[cfg(not(target_os = "macos"))]
-pub use cosmic::{Fonts, faces, missing_fonts, mono_family, reading_fonts_since, sans_family, serif_family, warm};
+pub use cosmic::{Fonts, emoji_family_name, faces, missing_fonts, mono_family, reading_fonts_since, sans_family, serif_family, warm};
 
 use crate::render::bidi;
 use std::borrow::Cow;
+
+pub fn asks_for_emoji(c: char) -> bool {
+    use unicode_properties::{EmojiStatus, UnicodeEmoji};
+    matches!(c, '\u{fe0f}' | '\u{20e3}')
+        || matches!(
+            c.emoji_status(),
+            EmojiStatus::EmojiPresentation
+                | EmojiStatus::EmojiPresentationAndModifierBase
+                | EmojiStatus::EmojiPresentationAndEmojiComponent
+                | EmojiStatus::EmojiPresentationAndModifierAndEmojiComponent
+        )
+}
+
+pub fn pictured_as_emoji(grapheme: &str) -> bool {
+    use unicode_properties::UnicodeEmoji;
+    // A digit and a skin tone don't make an emoji.
+    let asks = |c| asks_for_emoji(c) && !(grapheme < "\u{2000}" && matches!(c, '\u{1f3fb}'..='\u{1f3ff}'));
+    grapheme.starts_with(|c: char| c.is_emoji_char()) && grapheme.contains(asks) && !grapheme.contains('\u{fe0e}')
+}
+
+pub fn cjk(c: char) -> bool {
+    matches!(c as u32, 0x1100..=0x11FF | 0x2E80..=0x9FFF | 0xA960..=0xA97F | 0xAC00..=0xD7FF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
+}
 
 pub const BOLD: u16 = 1;
 pub const ITALIC: u16 = 2;

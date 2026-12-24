@@ -18,6 +18,7 @@ pub mod raster;
 pub mod remote;
 pub mod scheme;
 pub mod svg;
+mod svg_emoji;
 pub mod text;
 pub mod theme;
 

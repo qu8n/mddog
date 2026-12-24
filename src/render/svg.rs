@@ -1,14 +1,21 @@
 //! SVG: parsing with the system's fonts, and drawing into bitmaps. Images, diagrams and icons all draw through it.
 use std::borrow::Cow;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
+#[cfg(not(target_os = "macos"))]
+use std::{
+    collections::HashMap,
+    sync::{Mutex, PoisonError},
+};
 
 use resvg::usvg;
 
 use crate::render::page::Bitmap;
 use crate::render::scheme;
+use crate::render::svg_emoji;
 
 #[cfg(not(target_os = "macos"))]
-fn fontdb() -> Arc<usvg::fontdb::Database> {
+pub fn fontdb() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
@@ -63,7 +70,7 @@ fn face_info(f: &cosmic_text::fontdb::FaceInfo) -> usvg::fontdb::FaceInfo {
 }
 
 #[cfg(target_os = "macos")]
-fn fontdb() -> Arc<usvg::fontdb::Database> {
+pub fn fontdb() -> Arc<usvg::fontdb::Database> {
     static DB: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = usvg::fontdb::Database::new();
@@ -87,8 +94,22 @@ fn fontdb() -> Arc<usvg::fontdb::Database> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn resolver() -> usvg::FontResolver<'static> {
-    usvg::FontResolver::default()
+fn resolver(alone: bool) -> usvg::FontResolver<'static> {
+    let mut resolver = usvg::FontResolver::default();
+    if alone {
+        // usvg opens font after font for each symbol, and a label's symbols are laid out three times.
+        let (first, found) = (resolver.select_fallback, Mutex::new(HashMap::new()));
+        resolver.select_fallback = Box::new(move |c, used, db| {
+            let key = (c, used.to_vec());
+            let known = found.lock().unwrap_or_else(PoisonError::into_inner).get(&key).copied();
+            known.unwrap_or_else(|| {
+                let id = first(c, used, db);
+                found.lock().unwrap_or_else(PoisonError::into_inner).insert(key, id);
+                id
+            })
+        });
+    }
+    resolver
 }
 
 #[cfg(target_os = "macos")]
@@ -99,8 +120,9 @@ fn nearest(db: &usvg::fontdb::Database, family: &str, (weight, style): (u16, usv
         .map(|f| f.id)
 }
 
+/// `alone` is whether each symbol is in a text of its own. In a shared one, the words take the symbol's font too.
 #[cfg(target_os = "macos")]
-fn resolver() -> usvg::FontResolver<'static> {
+fn resolver(alone: bool) -> usvg::FontResolver<'static> {
     let pick = usvg::FontResolver::default_font_selector();
     let select_font: usvg::FontSelectionFn<'static> = Box::new(move |font, db| {
         let id = pick(font, db)?;
@@ -125,13 +147,21 @@ fn resolver() -> usvg::FontResolver<'static> {
     let select_fallback: usvg::FallbackSelectionFn<'static> = Box::new(move |c, used, db| {
         let want = used.first().and_then(|&id| db.face(id)).map(|f| (f.weight.0, f.style));
         let cjk = crate::render::text::cjk(c);
-        if !cjk && let Some(id) = first(c, used, db) {
+        let mut skip = used.to_vec();
+        if alone {
+            // With a font that another label loaded, or the emoji font, a symbol could change its width between layouts.
+            let own = fontdb();
+            skip.extend(db.faces().filter(|f| own.face(f.id).is_none()).map(|f| f.id));
+        }
+        if !cjk && let Some(id) = first(c, &skip, db) {
             let family = db.face(id).and_then(|f| f.families.first()).map(|(n, _)| n.clone()).unwrap_or_default();
             return want.and_then(|w| nearest(db, &family, w, used, c)).or(Some(id));
         }
         if let Some((paths, family)) = crate::render::text::fallback_font(c) {
             let loaded = |db: &usvg::fontdb::Database| db.faces().find(|f| f.families.iter().any(|(n, _)| *n == family)).and_then(|f| f.families.first()).map(|(n, _)| n.clone());
-            if loaded(db).is_none() {
+            // The system font's own name isn't in its file, so a font can be loaded and still not be found by name.
+            let read = |db: &usvg::fontdb::Database| db.faces().any(|f| matches!(&f.source, usvg::fontdb::Source::File(p) | usvg::fontdb::Source::SharedFile(p, _) if paths.contains(p)));
+            if loaded(db).is_none() && !read(db) {
                 let db = Arc::make_mut(db);
                 for p in paths {
                     db.load_font_source(usvg::fontdb::Source::File(p));
@@ -141,7 +171,7 @@ fn resolver() -> usvg::FontResolver<'static> {
                 return Some(id);
             }
         }
-        if cjk { first(c, used, db) } else { None }
+        if cjk || alone { first(c, used, db) } else { None }
     });
     usvg::FontResolver { select_font, select_fallback }
 }
@@ -179,12 +209,32 @@ pub fn svg_families(fonts: &[String]) -> String {
     out.join(", ")
 }
 
+const MOST_FONTS: usize = 32;
+
 pub fn svg_tree(data: &[u8]) -> Option<usvg::Tree> {
     let family = if cfg!(target_os = "macos") { "Helvetica" } else { system_font() };
-    // An image inside an SVG draws only from a data URL.
-    let images = usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _| None) };
-    let o = usvg::Options { fontdb: fontdb(), font_family: family.into(), image_href_resolver: images, font_resolver: resolver(), ..usvg::Options::default() };
-    usvg::Tree::from_data(data, &o).ok()
+    let options = |fontdb, alone| {
+        // An image inside an SVG draws only from a data URL.
+        let images = usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _| None) };
+        usvg::Options { fontdb, font_family: family.into(), image_href_resolver: images, font_resolver: resolver(alone), ..usvg::Options::default() }
+    };
+    let db = fontdb();
+    if let Some(labels) = svg_emoji::Labels::find(data, || svg_emoji::with_emoji(&db)) {
+        let with = if labels.has_emoji() { svg_emoji::with_emoji(&db)?.0.clone() } else { db.clone() };
+        let mut o = options(with, true);
+        // For an accent that no font has, usvg tries every font there is, and here again for each gap.
+        let lost = Arc::new(AtomicBool::new(false));
+        let (search, select) = (lost.clone(), o.font_resolver.select_fallback);
+        o.font_resolver.select_fallback = Box::new(move |c, used, db| {
+            search.fetch_or(used.len() > MOST_FONTS, Relaxed);
+            if search.load(Relaxed) { None } else { select(c, used, db) }
+        });
+        let tree = labels.placed(|svg| usvg::Tree::from_str(svg, &o).ok().filter(|_| !lost.load(Relaxed)));
+        if tree.is_some() {
+            return tree;
+        }
+    }
+    usvg::Tree::from_data(data, &options(db, false)).ok()
 }
 
 /// `data` with the `@media (prefers-color-scheme: …)` rules of its `<style>` text applied for a `dark` or light theme:

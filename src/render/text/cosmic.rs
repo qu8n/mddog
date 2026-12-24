@@ -99,6 +99,10 @@ pub fn warm() {
     system();
 }
 
+pub fn emoji_family_name() -> Option<&'static str> {
+    system().emoji.as_deref()
+}
+
 pub fn sans_family() -> &'static str {
     &system().sans
 }
@@ -265,10 +269,10 @@ impl Fonts {
             b.set_wrap(Wrap::None);
             b.set_size(None, None);
             let emoji = system().emoji.as_deref();
-            match emoji.filter(|_| s.contains(['\u{fe0f}', '\u{20e3}'])) {
+            match emoji.filter(|_| s.contains(asks_for_emoji)) {
                 Some(e) => {
-                    let pictured = Attrs { family: Family::Name(e), weight: Weight::NORMAL, style: Style::Normal, ..attrs.clone() };
-                    let spans = unicode_segmentation::UnicodeSegmentation::graphemes(s, true).map(|g| (g, if g.contains(['\u{fe0f}', '\u{20e3}']) { pictured.clone() } else { attrs.clone() }));
+                    let picture = Attrs { family: Family::Name(e), weight: Weight::NORMAL, style: Style::Normal, ..attrs.clone() };
+                    let spans = unicode_segmentation::UnicodeSegmentation::graphemes(s, true).map(|g| (g, if pictured_as_emoji(g) { picture.clone() } else { attrs.clone() }));
                     b.set_rich_text(spans, &attrs, Shaping::Advanced, None);
                 }
                 None => b.set_text(s, &attrs, Shaping::Advanced, None),
@@ -404,7 +408,7 @@ mod tests {
         }
     }
 
-    const EMOJI: [&str; 7] = ["✅", "👨‍👩‍👧", "🇦🇺", "❤️", "1️⃣", "🚀", "👩‍❤️‍👨"];
+    const EMOJI: [&str; 9] = ["✅", "👨‍👩‍👧", "🇦🇺", "❤️", "1️⃣", "🚀", "👩‍❤️‍👨", "😀", "✌🏽"];
 
     fn families(f: &mut Fonts, k: FontKey, s: &str) -> Vec<String> {
         let ids: Vec<_> = f.line(k, s).glyphs.iter().map(|g| g.font_id).collect();
@@ -423,7 +427,32 @@ mod tests {
             }
         }
         let k = FontKey::new(16.0, 0);
-        assert!(families(&mut f, k, "\u{2764}").iter().all(|n| !n.to_ascii_lowercase().contains("emoji")), "a heart with no U+FE0F is text, as in Chrome");
+        for t in ["\u{2764}", "😀\u{fe0e}"] {
+            let got = families(&mut f, k, t);
+            assert!(got.iter().all(|n| !n.to_ascii_lowercase().contains("emoji")), "{t:?} is text, as in Chrome, but drew in {got:?}");
+        }
+    }
+
+    #[test]
+    fn every_default_emoji_takes_the_emoji_font() {
+        use cosmic_text::skrifa::{FontRef, MetadataProvider};
+        use unicode_properties::UnicodeEmoji;
+        let db = &system().db;
+        let name = system().emoji.as_deref().expect("an emoji font");
+        let id = db.query(&fontdb::Query { families: &[Family::Name(name)], ..Default::default() }).unwrap();
+        let emoji: Vec<char> = db
+            .with_face_data(id, |data, i| {
+                let map = FontRef::from_index(data, i).unwrap().charmap();
+                ('\0'..=char::MAX).filter(|c| format!("{:?}", c.emoji_status()).starts_with("EmojiPresentation") && map.map(*c).is_some()).collect()
+            })
+            .unwrap();
+        assert!(emoji.len() > 1000, "{name} has only {} of them", emoji.len());
+        let mut f = Fonts::new();
+        for style in [0, BOLD, SEMIBOLD, ITALIC, MONO, MONO | BOLD] {
+            let k = FontKey::new(16.0, style);
+            let wrong: String = emoji.iter().filter(|c| families(&mut f, k, &c.to_string()).iter().any(|n| n != name)).collect();
+            assert!(wrong.is_empty(), "in style {style} a text font drew {wrong}");
+        }
     }
 
     #[test]
