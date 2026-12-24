@@ -85,7 +85,7 @@ fn stand_in(text: &str) -> &'static str {
         BidiClass::CS => Some(":"),
         _ => None,
     };
-    text.chars().find_map(sort).unwrap_or("|")
+    text.chars().find_map(sort).unwrap_or("!")
 }
 
 fn mirrored(c: char) -> bool {
@@ -390,7 +390,7 @@ impl<'a> Labels<'a> {
         let gaps = (self.lifts.iter().enumerate())
             .map(|(i, l)| {
                 let g = at(Mark::Gap(i))?;
-                if !l.emoji && at(Mark::Alone(i))?.font == g.font {
+                if !l.emoji && g.font.is_some() && at(Mark::Alone(i))?.font == g.font {
                     return Some(None);
                 }
                 let spacing = l.fit.map_or(Some(g.spacing), |f| fits[f])?;
@@ -731,7 +731,8 @@ fn trim(t: &mut [(String, usize, bool)]) {
 struct Measured {
     x: f32,
     y: f32,
-    font: fontdb::ID,
+    /// `None` for a box, or for more than one font.
+    font: Option<fontdb::ID>,
     spacing: f32,
     last: bool,
     letters: usize,
@@ -801,7 +802,7 @@ fn measure_text(t: &Text, marks: &Range<usize>, found: &mut Found) {
         let (Some(color), Some(g)) = (color, s.positioned_glyphs.first()) else { continue };
         let Some(&(spacing, last)) = spacing.get(&color) else { continue };
         let at = g.outline_transform();
-        let font = if s.positioned_glyphs.iter().all(|o| o.font == g.font) { g.font } else { fontdb::ID::dummy() };
+        let font = s.positioned_glyphs.iter().all(|o| o.font == g.font && o.id.0 != 0).then_some(g.font);
         let lined = s.underline.is_some() || s.overline.is_some() || s.line_through.is_some();
         let m = Some(Measured { x: at.tx, y: at.ty, font, spacing, last, letters, lined, size: s.font_size.get() });
         found.entry(color).and_modify(|old| *old = old.filter(|_| *old == m)).or_insert(m);
@@ -1078,7 +1079,7 @@ mod tests {
             assert!(g.windows(2).all(|g| g[1].x - g[0].x > 1.0), "{s}: letters on top of each other");
         }
         let faces = |s: &str| glyphs(&svg(&format!("<text>{s}</text>"))).into_iter().filter(|g| !g.emoji).map(|g| (g.text, g.font, g.id)).collect::<Vec<_>>();
-        assert_eq!(faces("😀لا"), faces("لا"), "letters still join");
+        assert_eq!(faces("😀لا"), faces("!لا").into_iter().filter(|g| g.0 != "!").collect::<Vec<_>>(), "letters still join");
     }
 
     #[test]
