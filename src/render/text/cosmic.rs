@@ -327,6 +327,11 @@ impl Fonts {
         let (z, ox, oy) = c.place(x, y);
         for g in &line.glyphs {
             let pg = g.physical((ox + LIFT, oy + LIFT), z);
+            if !cache.image_cache.contains_key(&pg.cache_key)
+                && let Some(img) = colr::image(fs, pg.cache_key)
+            {
+                cache.image_cache.insert(pg.cache_key, Some(img));
+            }
             let Some(img) = cache.get_image(fs, pg.cache_key) else { continue };
             let (w, h) = (img.placement.width, img.placement.height);
             if w == 0 || h == 0 {
@@ -470,6 +475,35 @@ mod tests {
         let rtl = "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ✅ \u{5e2}\u{5d5}\u{5dc}\u{5dd}";
         let parts = f.measure(k, "\u{5e9}\u{5dc}\u{5d5}\u{5dd} ") + f.measure(k, "✅") + f.measure(k, " \u{5e2}\u{5d5}\u{5dc}\u{5dd}");
         assert!((f.measure(k, rtl) - parts).abs() < 0.01, "an emoji in right-to-left text keeps its width");
+    }
+
+    #[test]
+    fn colrv1_glyphs_draw_in_color() {
+        const PX: usize = 20;
+        const RED: [u8; 4] = [255, 0, 0, 255];
+        const GREEN: [u8; 4] = [0, 255, 0, 255];
+        const BLUE: [u8; 4] = [0, 0, 255, 255];
+        const NONE: [u8; 4] = [0; 4];
+        let mut f = Fonts::new();
+        f.fs.db_mut().load_font_data(include_bytes!("../../../fixtures/colrv1.ttf").to_vec());
+        f.body = "mddog COLRv1".into();
+        let mut pixel = |glyph: &str, x: usize, y: usize| -> [u8; 4] {
+            let mut out = vec![0; PX * PX * 4];
+            let mut c = Canvas::new(&mut out, PX, PX, 1.0, 0.0, false, false);
+            f.draw(&mut c, FontKey::new(PX as f32, 0), glyph, 0.0, PX as f32);
+            drop(c);
+            let at = (y * PX + x) * 4;
+            [out[at], out[at + 1], out[at + 2], out[at + 3]]
+        };
+        assert_eq!([pixel("A", 0, 0), pixel("A", 19, 19)], [RED; 2], "a solid fill");
+        assert_eq!([pixel("B", 4, 10), pixel("B", 15, 10)], [GREEN, NONE], "a fill kept to the shape under it");
+        assert_eq!([pixel("E", 15, 4), pixel("E", 4, 4), pixel("E", 15, 15)], [BLUE, NONE, NONE], "a moved and scaled fill with no clip box");
+        for (glyph, red, blue) in [("C", (1, 10), (18, 10)), ("D", (10, 10), (0, 10)), ("F", (18, 9), (18, 10))] {
+            let (r, b) = (pixel(glyph, red.0, red.1), pixel(glyph, blue.0, blue.1));
+            assert!(r[0] > 220 && r[2] < 40 && b[2] > 220 && b[0] < 40, "gradient {glyph}: {r:?} to {b:?}");
+        }
+        let edge = pixel("G", 19, 10)[3];
+        assert!((126..=129).contains(&edge), "a clip that covers half a pixel leaves half its alpha, however many layers it holds: {edge}");
     }
 
     #[test]

@@ -29,6 +29,8 @@ A Markdown file is untrusted input:
 - Text drawn in terminal cells has its control characters replaced, so a file can't inject escape sequences.
 - mddog never writes the file it shows.
 
+Comment code only to say why, when the names, structure, and tests can't show it. Keep a comment to a line or two.
+
 ## Checks
 
 - `./check.sh` runs every check that CI runs on the Rust code and the plugin.
@@ -61,6 +63,7 @@ The pty tests need the bigger `--shm-size`, and the render tests need the fonts.
 | `reference/e2e/` | Drives mddog in a herdr pane inside Ghostty. `MDDOG_PANE` names the pane |
 | `reference/capture.mjs` | Captures github.com's view of a file, to compare by eye. Don't commit the captures |
 | `reference/export-grammars.mjs` | Rebuilds `assets/textmate/` from starry-night |
+| `reference/colrv1-font.py` | Rebuilds `fixtures/colrv1.ttf`, the color font the Linux text tests draw |
 | `reference/bench/` | Benchmarks the viewer. `viewer.py` explains the setup |
 | `reference/probes/langs.md` | Code samples in many languages, for highlight checks |
 

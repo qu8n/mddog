@@ -14,6 +14,8 @@ pub fn reading_fonts_since() -> Option<std::time::Instant> {
     None
 }
 #[cfg(not(target_os = "macos"))]
+mod colr;
+#[cfg(not(target_os = "macos"))]
 mod cosmic;
 #[cfg(not(target_os = "macos"))]
 pub use cosmic::{Fonts, faces, missing_fonts, mono_family, reading_fonts_since, sans_family, serif_family, warm};
