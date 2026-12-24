@@ -1,6 +1,6 @@
 [package]
 name = "mddog"
-version = "2.0.2"
+version = "2.0.3"
 edition = "2024"
 description = "Read Markdown in your terminal like it's on GitHub or Obsidian, with big headings, diagrams, and math"
 license = "MIT"
