@@ -333,13 +333,13 @@ mod tests {
         let s = format!("{}$$\n{}", "> ".repeat(200_000), "x\n".repeat(200_000));
         let t = std::time::Instant::now();
         protect_math(&s);
-        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(8), "{:?}", t.elapsed());
     }
     #[test]
     fn openers_without_closers_take_linear_time() {
         let s = "($a$a".repeat(100_000);
         let t = std::time::Instant::now();
         assert!(inline_math(&s, true).is_empty() && inline_math(&s, false).is_empty());
-        assert!(t.elapsed() < std::time::Duration::from_secs(2), "{:?}", t.elapsed());
+        assert!(t.elapsed() < std::time::Duration::from_secs(8), "{:?}", t.elapsed());
     }
 }

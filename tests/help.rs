@@ -4,7 +4,7 @@ use std::io::{Read, Write};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// The terminal's answer to the viewer's probe, for a cell `(width, height)` device pixels big. It answers all three
@@ -27,33 +27,6 @@ fn rex_probe_reply(cell: (u16, u16)) -> Vec<u8> {
 /// never waits this long. It is long because a loaded machine (a parallel build, other test binaries) can make a step
 /// that takes 50 ms take seconds.
 const LIMIT: Duration = Duration::from_secs(30);
-
-/// How many viewers run at once, out of `(running, wake)`. Each renders on several threads, so all of them at once
-/// on a loaded machine starve each other and the waits above run out.
-static SLOTS: (Mutex<usize>, Condvar) = (Mutex::new(0), Condvar::new());
-
-/// A place among the viewers that may run at once, held until the viewer's terminal closes.
-struct Slot;
-
-impl Slot {
-    fn take() -> Slot {
-        let max = std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(2));
-        let (count, wake) = &SLOTS;
-        // A viewer that a failed test left running never gives its place back, so a wait this long goes ahead anyway.
-        let (mut n, _) = wake.wait_timeout_while(count.lock().unwrap_or_else(std::sync::PoisonError::into_inner), LIMIT, |n| *n >= max).unwrap_or_else(std::sync::PoisonError::into_inner);
-        *n += 1;
-        Slot
-    }
-}
-
-impl Drop for Slot {
-    fn drop(&mut self) {
-        let (count, wake) = &SLOTS;
-        let mut n = count.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        *n = n.saturating_sub(1);
-        wake.notify_one();
-    }
-}
 
 fn find(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
@@ -109,12 +82,13 @@ fn start_replying(exe: &std::path::Path, args: &[&str], dir: Option<&std::path::
 static OPENPTY: Mutex<()> = Mutex::new(());
 
 fn start_sized(exe: &std::path::Path, args: &[&str], dir: Option<&std::path::Path>, mut size: libc::winsize, reply: Vec<u8>, env: &[(&str, &str)], job: bool) -> Viewer {
-    let slot = Slot::take();
     let (mut master, mut slave) = (0, 0);
     {
         let _guard = OPENPTY.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         // SAFETY: each pointer is a valid out-pointer or null, which openpty allows for the name and termios.
-        assert_eq!(unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) }, 0);
+        let mut open = || unsafe { libc::openpty(&mut master, &mut slave, std::ptr::null_mut(), std::ptr::null_mut(), &raw mut size) } == 0;
+        // macOS sometimes gives ENXIO, and a second try works.
+        assert!(open() || open(), "{}", std::io::Error::last_os_error());
     }
     // SAFETY: openpty returned a new fd that nothing else owns.
     let slave = unsafe { OwnedFd::from_raw_fd(slave) };
@@ -161,7 +135,6 @@ fn start_sized(exe: &std::path::Path, args: &[&str], dir: Option<&std::path::Pat
     let (reader, mut writer, seen) = (tty.try_clone().unwrap(), tty.try_clone().unwrap(), out.clone());
     std::thread::spawn(move || {
         // The read fails once the viewer and everything it started have closed the terminal.
-        let _slot = slot;
         let mut reader = reader;
         let mut buf = vec![0; 1 << 16];
         let mut answered = false;
@@ -295,12 +268,11 @@ fn tmux_that_never_answers_is_refused() {
 fn tmux_without_images_says_how_to_get_one_with_images() {
     let path = fake_tmux("tmux-3.8", "echo \" $(date +%s) 256,clipboard,kittygraphics,sync\"");
     let Viewer { mut child, out, .. } = open(GFM, 80, &[("TMUX", "/tmp/tmux-1/default,1,0"), ("PATH", &path)]);
+    wait_for(&out, 0, b"brew install --HEAD tmux");
+    wait_for(&out, 0, b"--enable-images");
     let exit = exits_within(&mut child, LIMIT);
     let _ = child.kill();
     assert_eq!(exit, Some(false), "a tmux without images wasn't refused");
-    let text = String::from_utf8_lossy(&out.lock().unwrap()).replace(['\r', '\n'], "");
-    assert!(text.contains("brew install --HEAD tmux"), "the refusal doesn't say how to get a tmux with images: {text}");
-    assert!(text.contains("--enable-images"), "the refusal doesn't say how to build a tmux with images: {text}");
 }
 
 #[test]
@@ -468,19 +440,15 @@ fn a_save_during_startup_is_shown() {
     let dir = scratch("startup");
     let file = dir.join("a.md");
     std::fs::write(&file, "# One\n").unwrap();
-    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &[]);
+    let trace = dir.join("trace.log");
+    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &[("MDDOG_TRACE", trace.to_str().unwrap())]);
     wait_for(&out, 0, b"\x1b[c");
     std::fs::write(&file, "# Two\n").unwrap();
-    wait_for(&out, 0, b"a=p,");
-    let end = Instant::now() + LIMIT;
-    while find(&out.lock().unwrap(), b"Reloaded").is_none() && Instant::now() < end {
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    let reloaded = find(&out.lock().unwrap(), b"Reloaded").is_some();
+    // The viewer may first read the file after the save, and then there's no reload.
+    wait_trace(&trace, "top=\"Two");
     tty.write_all(b"q").unwrap();
     let _ = exits_within(&mut child, LIMIT);
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(reloaded, "the save made before the watcher started was never shown");
 }
 
 #[test]
@@ -1163,6 +1131,7 @@ fn a_scheme_change_under_the_file_list_waits_for_a_page() {
     let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
     let Viewer { mut child, mut tty, out } = start(&[], Some(&dir), 80, &env, false);
     wait_for(&out, 0, b"A title");
+    wait_for(&out, 0, b"\x1b[c");
     let loads = || std::fs::read_to_string(&trace).unwrap_or_default().matches("mark page loaded").count();
     tty.write_all(b"\x1b[?997;2n\x1b]11;rgb:ffff/ffff/ffff\x1b\\").unwrap();
     std::thread::sleep(Duration::from_millis(500));
@@ -1922,8 +1891,9 @@ fn bare_mdd_lists_files_and_opens_one() {
     std::fs::write(dir.join("sub/beta.md"), "# Beta title\n\ntext\n").unwrap();
     let cfg = no_preview(&dir);
     let Viewer { mut child, mut tty, out } = start(&[], Some(&dir.join("sub")), 80, &[("XDG_CONFIG_HOME", cfg.to_str().unwrap())], false);
-    let list = wait_for(&out, 0, b"Beta title");
+    let list = wait_for(&out, 0, b" files");
     let probe = wait_for(&out, 0, b"\x1b[c");
+    wait_for(&out, 0, b"Beta title");
     wait_for(&out, 0, b"Alpha title");
     tty.write_all(b"bet\r").unwrap();
     let shown = wait_for(&out, probe, b"a=p,");
@@ -2009,19 +1979,26 @@ fn the_wheel_scrolls_the_list_preview_under_the_pointer() {
     reply.splice(0..0, *b"\x1b[?1016;2$y");
     let trace = dir.join("trace.log");
     let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
-    let Viewer { mut child, tty, out } = start_replying(env!("CARGO_BIN_EXE_mdd").as_ref(), &[dir.to_str().unwrap()], None, 80, (18, 38), reply, &env, false);
-    wait_for(&out, 0, b"A title");
-    wait_count(&trace, "preview sent", 1);
+    let Viewer { mut child, mut tty, out } = start_replying(env!("CARGO_BIN_EXE_mdd").as_ref(), &[dir.to_str().unwrap()], None, 80, (18, 38), reply, &env, false);
+    select_a(&mut tty, &out, &trace);
     // 80 by 40 cells: the list takes rows 4 to 20 and the preview rows 22 to 39. Cell (10, 30) is in the preview.
-    let mut tty = tty;
     tty.write_all(b"\x1b[<65;171;1121M").unwrap();
     wait_trace(&trace, "a.md top=114 ");
     // Cell (10, 5) is in the list: the selection moves, and the next file starts at its top.
+    let shown = std::fs::read_to_string(&trace).unwrap().matches("b.md top=0 ").count();
     tty.write_all(b"\x1b[<65;171;171M").unwrap();
-    wait_trace(&trace, "b.md top=0 ");
+    wait_count(&trace, "b.md top=0 ", shown + 1);
     tty.write_all(b"\x03").unwrap();
     let _ = exits_within(&mut child, LIMIT);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Selects `a.md`, the top row. The list keeps the first file it finds selected, and a slow walk can find another first.
+fn select_a(tty: &mut std::fs::File, out: &Mutex<Vec<u8>>, trace: &std::path::Path) {
+    wait_for(out, 0, b"A title");
+    wait_for(out, 0, b"\x1b[c");
+    tty.write_all(b"\x1b[H").unwrap();
+    wait_trace(trace, "a.md for=");
 }
 
 /// A list over `a.md`, newest, and an older `b.md`, in 80 by 40 cells of 18 by 38 px: the list takes rows 4 to 20
@@ -2035,9 +2012,8 @@ fn preview_list(name: &str, a: &str) -> (std::path::PathBuf, std::path::PathBuf,
     std::fs::File::options().write(true).open(&b).unwrap().set_modified(std::time::SystemTime::now() - Duration::from_secs(600)).unwrap();
     let trace = dir.join("trace.log");
     let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap())];
-    let v = start_replying(env!("CARGO_BIN_EXE_mdd").as_ref(), &[dir.to_str().unwrap()], None, 80, (18, 38), probe_reply((18, 38)), &env, false);
-    wait_for(&v.out, 0, b"A title");
-    wait_count(&trace, "preview sent", 1);
+    let mut v = start_replying(env!("CARGO_BIN_EXE_mdd").as_ref(), &[dir.to_str().unwrap()], None, 80, (18, 38), probe_reply((18, 38)), &env, false);
+    select_a(&mut v.tty, &v.out, &trace);
     (dir, trace, v)
 }
 
@@ -2050,6 +2026,7 @@ fn field(line: &str, key: &str) -> u32 {
 fn the_preview_keys_scroll_the_list_preview_and_keep_the_selection() {
     let long: String = (0..300).map(|i| format!("line {i}\n\n")).collect();
     let (dir, trace, Viewer { mut child, mut tty, .. }) = preview_list("listkeys", &format!("# A title\n\n{long}"));
+    let start = std::fs::read_to_string(&trace).unwrap().len();
     // Ctrl-e three times: three rows of 38 px. Ctrl-f a screen, the preview's 18 rows less 2.
     tty.write_all(b"\x05\x05\x05").unwrap();
     wait_trace(&trace, "a.md top=114 ");
@@ -2062,7 +2039,7 @@ fn the_preview_keys_scroll_the_list_preview_and_keep_the_selection() {
     let _ = exits_within(&mut child, LIMIT);
     let log = std::fs::read_to_string(&trace).unwrap_or_default();
     let _ = std::fs::remove_dir_all(&dir);
-    assert!(!log.contains("b.md top="), "the selection moved");
+    assert!(!log[start..].contains("b.md top="), "the selection moved");
 }
 
 #[test]
@@ -2096,7 +2073,6 @@ fn a_font_size_change_keeps_the_preview_on_the_same_text() {
 fn a_held_screen_key_shows_each_part_as_it_is_drawn() {
     let long: String = (0..300).map(|i| format!("line {i}\n\n")).collect();
     let (dir, trace, Viewer { mut child, mut tty, .. }) = preview_list("listheld", &format!("# A title\n\n{long}"));
-    wait_trace(&trace, "a.md top=0 ");
     std::thread::sleep(Duration::from_millis(300));
     let start = std::fs::read_to_string(&trace).unwrap().len();
     for _ in 0..30 {
@@ -2772,6 +2748,7 @@ fn configured_extensions_fill_the_file_list() {
     let Viewer { mut child, mut tty, out } = start(&[], Some(&dir), 80, &[("XDG_CONFIG_HOME", cfg.to_str().unwrap())], false);
     wait_for(&out, 0, b"Quarto title");
     wait_for(&out, 0, b"Zeta title");
+    wait_for(&out, 0, b"\x1b[c");
     assert!(find(&out.lock().unwrap(), b"R title").is_none(), "the list showed a .rmd file");
     tty.write_all(b"\x03").unwrap();
     let _ = exits_within(&mut child, LIMIT);
@@ -2965,6 +2942,7 @@ fn the_unknown_key_notice_waits_for_the_first_file_from_the_list() {
     std::fs::write(dir.join("mddog/config.toml"), "future_key = 1\n[file_list.preview]\nshow_by_default = false\n").unwrap();
     let Viewer { mut child, mut tty, out } = start(&[], Some(&dir), 80, &[("XDG_CONFIG_HOME", dir.to_str().unwrap())], false);
     let list = wait_for(&out, 0, b"Alpha title");
+    wait_for(&out, 0, b"\x1b[c");
     assert!(!String::from_utf8_lossy(&out.lock().unwrap()).contains("Unknown config key"));
     tty.write_all(b"alpha\r").unwrap();
     let shown = wait_for(&out, list, b"a=p,");
