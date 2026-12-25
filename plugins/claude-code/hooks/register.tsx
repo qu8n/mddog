@@ -1,5 +1,5 @@
-import type { EngineInterface, Register, Timer } from 'claude-code'
-import { mismatch, type Out, type Picture, type Tile } from './headless'
+import type { Child, EngineInterface, Register, Timer } from 'claude-code'
+import { mismatch, tooOld, type Ask, type Drawn, type Out, type Picture } from './headless'
 
 const PANE = 'mddog'
 const TOOL = 'mcp__mddog__open'
@@ -25,6 +25,11 @@ const ROW_PX = 19.5
 const SETTLE_MS = 300
 // CSS px per mdd column: tiles are drawn at this, so the 2x pixels map one to one.
 const MDD_COLUMN_PX = 8
+// Tiles of the desktop pane to ask for past each end of the view, so a scroll finds them drawn.
+const AHEAD = 4
+
+// A tile of the page, with its size at full scale and its pictures once mdd drew them.
+type Tile = { rows: number; width: number; height: number; sharp?: Picture; small?: Picture }
 
 // One mdd child and its tiles per surface: a session can draw the pane on the terminal and on the
 // mobile app at once, at different widths and in different formats.
@@ -33,7 +38,10 @@ type View = {
   tiles: Tile[]
   keep: number
   error: string
-  child?: AsyncGenerator<unknown, unknown>
+  // Set from the moment mdd is asked for, before it has a token to close.
+  child?: { token?: Child }
+  page: number
+  asked: string
   aborts: number
   // The Svg sources of the tiles last drawn, by file, so a scroll reads only the tiles new to the view.
   sources: Map<string, string>
@@ -48,14 +56,19 @@ const views = new Map<string, View>()
 
 function view(surface: string) {
   let v = views.get(surface)
-  if (!v) views.set(surface, (v = { columns: 0, tiles: [], keep: Infinity, error: '', aborts: 0, sources: new Map() }))
+  if (!v) views.set(surface, (v = { columns: 0, tiles: [], keep: Infinity, error: '', page: 0, asked: '', aborts: 0, sources: new Map() }))
   return v
 }
 
-function stop() {
+function hangUp($: EngineInterface, v: View) {
+  const token = v.child?.token
+  v.child = undefined
+  if (token) void $.process.close({ token }).catch(() => {})
+}
+
+function stop($: EngineInterface) {
   for (const v of views.values()) {
-    void v.child?.return(undefined)
-    v.child = undefined
+    hangUp($, v)
     v.columns = 0
     v.moving?.cancel()
     v.moving = undefined
@@ -79,60 +92,83 @@ async function source($: EngineInterface, t: Picture) {
 }
 
 function start($: EngineInterface, v: View, cols: number, webp: boolean) {
-  void v.child?.return(undefined)
-  v.tiles = []
-  v.sources = new Map()
-  v.columns = cols
-  const stream = $.process.spawn({
-    argv: ['sh', '-c', `exec "\${MDDOG_BIN:-mdd}" --headless "$0"${webp ? ' --webp' : ''} -- "$1"`, String(cols), file],
-  })
-  v.child = stream
+  hangUp($, v)
+  const child: { token?: Child } = {}
+  Object.assign(v, { child, tiles: [], sources: new Map(), columns: cols, page: 0, asked: '' })
   void (async () => {
     let rest = ''
     try {
-      for await (const { stream: pipe, text } of stream) {
-        if (v.child !== stream) break
-        if (pipe === 'stderr') {
+      const { token } = await $.process.open({
+        argv: ['sh', '-c', `exec "\${MDDOG_BIN:-mdd}" --headless "$0"${webp ? ' --webp' : ''} -- "$1"`, String(cols), file],
+      })
+      if (v.child !== child) return void $.process.close({ token }).catch(() => {})
+      child.token = token
+      while (v.child === child) {
+        const piece = await $.process.read({ token })
+        if (v.child !== child || 'exit' in piece) break
+        const text = 'text' in piece ? piece.text : ''
+        if (piece.stream === 'stderr') {
           v.error = text.trim().split('\n').at(-1) ?? ''
-          $.ui.invalidate('ui.render')
-          continue
+        } else {
+          const lines = (rest + text).split('\n')
+          rest = lines.pop() ?? ''
+          if (lines.length === 0) continue
+          for (const line of lines) take(v, JSON.parse(line) as Out)
         }
-        const lines = (rest + text).split('\n')
-        rest = lines.pop() ?? ''
-        const last = lines.at(-1)
-        if (last) {
-          const out = JSON.parse(last) as Out
-          const wrong = mismatch(out.protocol)
-          if (wrong) {
-            v.error = wrong
-            v.tiles = []
-            $.ui.invalidate('ui.render')
-            break
-          }
-          v.tiles = out.tiles
-          v.keep = out.keep
-          v.aborts = 0
-          v.error = ''
-          $.ui.invalidate('ui.render')
-        }
+        $.ui.invalidate('ui.render')
       }
     } catch (e) {
-      if (v.child === stream && v.aborts++ < 3) {
-        v.child = undefined
+      const old = tooOld(e)
+      if (v.child === child && !old && v.aborts++ < 3) {
+        hangUp($, v)
         v.columns = 0
         $.ui.invalidate('ui.render')
         return
       }
-      if (v.child === stream) v.error = `couldn't run mdd: ${String(e)}`
+      if (v.child === child) v.error = old ?? `couldn't run mdd: ${String(e)}`
     }
-    if (v.child === stream) {
-      v.child = undefined
+    if (v.child === child) {
+      hangUp($, v)
       v.error ||= 'mddog stopped. Run /mddog again to restart it.'
       $.ui.invalidate('ui.render')
     }
   })()
 }
 
+function take(v: View, out: Out) {
+  const wrong = mismatch(out.protocol)
+  if (wrong) {
+    v.error = wrong
+    v.tiles = []
+    return
+  }
+  if (out.page !== v.page) {
+    const { rows, tileRows, width, rowHeight } = out
+    v.page = out.page
+    v.tiles = Array.from({ length: Math.ceil(rows / tileRows) }, (_, i) => {
+      const n = Math.min(tileRows, rows - i * tileRows)
+      return { rows: n, width, height: n * rowHeight }
+    })
+  }
+  for (const { tile, small, ...sharp } of out.tiles as Drawn[]) {
+    const t = v.tiles[tile]
+    if (t) Object.assign(t, { sharp, small })
+  }
+  v.keep = out.keep
+  v.aborts = 0
+  v.error = ''
+}
+
+function ask($: EngineInterface, v: View, want: number[]) {
+  const token = v.child?.token
+  const text = `${JSON.stringify({ want } satisfies Ask)}\n`
+  if (!token || text === v.asked) return
+  v.asked = text
+  // A child that is gone ends the read loop, which says so.
+  void $.process.send({ token, text }).catch(() => {})
+}
+
+// The tiles to draw, nearest first, as many as the terminal keeps. Those within a tile of the view are asked for.
 function nearest({ tiles, keep }: View, offset: number, rows: number) {
   let top = 0
   const gaps = tiles.map((t, i) => {
@@ -140,7 +176,8 @@ function nearest({ tiles, keep }: View, offset: number, rows: number) {
     top += t.rows
     return { i, gap }
   })
-  return new Set(gaps.sort((a, b) => a.gap - b.gap).slice(0, keep).map(g => g.i))
+  const near = gaps.sort((a, b) => a.gap - b.gap).slice(0, keep)
+  return { near: new Set(near.map(g => g.i)), want: near.filter(g => g.gap < (tiles[0]?.rows ?? 0)).map(g => g.i) }
 }
 
 // The picture to draw for each tile near the view. Small copies cover the view first, and a tile each side
@@ -148,7 +185,7 @@ function nearest({ tiles, keep }: View, offset: number, rows: number) {
 // lasts. Once scrolling stops the margins give way, so a view full of pictures can go all sharp. A picture
 // too big for one Svg is never drawn.
 function window({ tiles, columns, rowPx = ROW_PX, moving }: View, offset: number, bodyRows: number) {
-  const rows = (t: Tile) => css(columns, t, t.height ?? 0) / rowPx
+  const rows = (t: Tile) => css(columns, t, t.height) / rowPx
   let top = 0
   let at = tiles.length
   let end = tiles.length - 1
@@ -163,11 +200,14 @@ function window({ tiles, columns, rowPx = ROW_PX, moving }: View, offset: number
   at = Math.min(at, end)
   const order = []
   for (let i = at; i <= end; i++) order.push(i)
-  for (let step = 1; at - step >= 0 || end + step < tiles.length; step++) order.push(end + step, at - step)
+  for (let step = 1; at - step >= 0 || end + step < tiles.length; step++) {
+    if (end + step < tiles.length) order.push(end + step)
+    if (at - step >= 0) order.push(at - step)
+  }
   const near = new Map<number, Picture>()
   // A gap Svg costs under GAP_CHARS. There is a run of gaps before each drawn tile and one after the last,
   // and a run takes one more Svg per 4096 px.
-  const height = tiles.reduce((sum, t) => sum + (t.height ?? 0), 0)
+  const height = tiles.reduce((sum, t) => sum + t.height, 0)
   let spent = GAP_CHARS * (1 + Math.ceil(height / SVG_MAX_PX))
   const put = (i: number, p: Picture | undefined) => {
     const was = near.get(i)
@@ -177,10 +217,10 @@ function window({ tiles, columns, rowPx = ROW_PX, moving }: View, offset: number
     near.set(i, p)
   }
   const needed = order.slice(0, end - at + (moving ? 3 : 1))
-  for (const i of needed) put(i, tiles[i]?.small ?? tiles[i])
-  for (const i of needed) if (tiles[i]?.small) put(i, tiles[i])
-  for (const i of order.slice(needed.length)) put(i, tiles[i]?.small ?? tiles[i])
-  return near
+  for (const i of needed) put(i, tiles[i]?.small ?? tiles[i]?.sharp)
+  for (const i of needed) if (tiles[i]?.small) put(i, tiles[i]?.sharp)
+  for (const i of order.slice(needed.length)) put(i, tiles[i]?.small ?? tiles[i]?.sharp)
+  return { near, want: order.slice(0, end - at + 1 + 2 * AHEAD) }
 }
 
 // Blank Svgs as tall as the run of tiles they stand for. The desktop drew an Svg with no content and a
@@ -190,16 +230,16 @@ function gap(columns: number, run: Tile[]) {
   const t = run[0]
   const parts: { source: string; height: number }[] = []
   if (!t) return parts
-  for (let h = run.reduce((sum, t) => sum + (t.height ?? 0), 0); h > 0; h -= SVG_MAX_PX) {
+  for (let h = run.reduce((sum, t) => sum + t.height, 0); h > 0; h -= SVG_MAX_PX) {
     const part = Math.min(h, SVG_MAX_PX)
-    parts.push({ source: svg(t.width ?? 0, part, '<rect width="100%" height="100%" fill-opacity="0"/>'), height: css(columns, t, part) })
+    parts.push({ source: svg(t.width, part, '<rect width="100%" height="100%" fill-opacity="0"/>'), height: css(columns, t, part) })
   }
   return parts
 }
 
 // A tile's pixels in CSS px: the tile is `columns` mdd columns wide.
 function css(columns: number, t: Tile, px: number) {
-  return (px * columns * MDD_COLUMN_PX) / (t.width || 1)
+  return (px * columns * MDD_COLUMN_PX) / t.width
 }
 
 async function show($: EngineInterface, path: string) {
@@ -207,7 +247,7 @@ async function show($: EngineInterface, path: string) {
   for (const v of views.values()) Object.assign(v, { tiles: [], error: '', columns: 0, aborts: 0 })
   const opened = await $.ui.open({ id: PANE, title: path.split('/').at(-1) ?? path })
   // An undrawn pane raises no ui.render, so stop the old file's child. A later seat (a wider terminal) renders and starts a new one.
-  if (!opened.isPlaced) stop()
+  if (!opened.isPlaced) stop($)
   $.ui.invalidate('ui.render')
   return opened
 }
@@ -265,14 +305,14 @@ export const register: Register = on => {
   })
 
   on('session.end', ($, e, next) => {
-    stop()
+    stop($)
     views.clear()
     file = ''
     return next(e)
   })
 
   on('ui.close', { id: PANE }, ($, e, next) => {
-    stop()
+    stop($)
     return next(e)
   })
 
@@ -282,8 +322,8 @@ export const register: Register = on => {
   on('ui.scroll', { component: 'Pane', requestId: PANE }, ($, e, next) => {
     const drawing = [...views.values()].filter(v => v.tiles.length > 0)
     const v = drawing.length === 1 ? drawing[0] : undefined
-    if (v?.tiles[0]?.width && e.contentRows > 0) {
-      const px = v.tiles.reduce((sum, t) => sum + css(v.columns, t, t.height ?? 0), 0) / e.contentRows
+    if (v && e.contentRows > 0) {
+      const px = v.tiles.reduce((sum, t) => sum + css(v.columns, t, t.height), 0) / e.contentRows
       if (px > 10 && px < 40) v.rowPx = px
     }
     for (const v of drawing) {
@@ -306,7 +346,8 @@ export const register: Register = on => {
       if (v.tiles.length === 0) return v.error ? <Text color="red">{v.error}</Text> : <Text dimColor>Rendering {file}…</Text>
       // The read below waits, and a new round may land meanwhile, so the drawing uses this round alone.
       const { tiles, columns } = v
-      const near = window(v, e.props.scroll.offset, e.props.scroll.bodyRows)
+      const { near, want } = window(v, e.props.scroll.offset, e.props.scroll.bodyRows)
+      ask($, v, want)
       const read = new Map<string, string>()
       await Promise.all([...near.values()].map(async p => {
         // A file the next round already swept is left a gap until that round's tiles arrive.
@@ -327,7 +368,7 @@ export const register: Register = on => {
           continue
         }
         flush(i)
-        drawn.push({ key: `tile-${i}`, source: s, alt: `${file}, part ${i + 1} of ${tiles.length}`, height: css(columns, t, t.height ?? 0) })
+        drawn.push({ key: `tile-${i}`, source: s, alt: `${file}, part ${i + 1} of ${tiles.length}`, height: css(columns, t, t.height) })
       }
       flush(tiles.length)
       return (
@@ -344,12 +385,13 @@ export const register: Register = on => {
     if (file && cols > 0 && cols !== v.columns) start($, v, cols, false)
     if (!file) return <Text dimColor>Run /mddog {'<file.md>'} to view a file here.</Text>
     if (v.tiles.length === 0) return v.error ? <Text color="red">{v.error}</Text> : <Text dimColor>Rendering {file}…</Text>
-    const near = nearest(v, e.props.scroll.offset, e.props.scroll.bodyRows)
+    const { near, want } = nearest(v, e.props.scroll.offset, e.props.scroll.bodyRows)
+    ask($, v, want)
     return (
       <Box flexDirection="column">
         {v.error && <Text color="red">{v.error}</Text>}
-        {v.tiles.map((t, i) => !near.has(i) ? <Box key={`gap-${i}`} height={t.rows} /> : (
-          <Image key={`tile-${i}`} source={{ file: t.file, format: 'png' }} columns={v.columns} rows={t.rows} alt={i === 0 ? `${file} (this terminal can't show images)` : ' '} />
+        {v.tiles.map((t, i) => !t.sharp || !near.has(i) ? <Box key={`gap-${i}`} height={t.rows} /> : (
+          <Image key={`tile-${i}`} source={{ file: t.sharp.file, format: 'png' }} columns={v.columns} rows={t.rows} alt={i === 0 ? `${file} (this terminal can't show images)` : ' '} />
         ))}
       </Box>
     )

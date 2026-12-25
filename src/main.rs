@@ -22,6 +22,8 @@ Usage
 Options
   -h, --help                show this help
   -V, --version             show the version
+  --render out.png file.md  draw the page to a PNG. Prints its first row and the last --scroll.
+                            Takes --cols N, --rows N, --scroll ROW, --theme dark|light
 
 In the viewer, press ? to list the keys.
 ";
@@ -95,12 +97,11 @@ fn main() {
         if headless.is_some() || webp {
             usage("--render can't go with --headless or --webp");
         }
-        let (Some(cols), Some(rows)) = (cols, rows) else { usage("--render needs --cols and --rows") };
         if file.is_empty() || file == "-" {
             usage("--render needs a file, not standard input");
         }
         check_file(Path::new(&file)).unwrap_or_else(|e| fail(&e));
-        std::process::exit(render_once::run(&render_once::Job { file: PathBuf::from(file), out, cols, rows, scroll: scroll.unwrap_or(0), dark }));
+        std::process::exit(render_once::run(&render_once::Job { file: PathBuf::from(file), out, cols: cols.unwrap_or(100), rows, scroll: scroll.unwrap_or(0), dark }));
     }
     if let Some(cols) = headless {
         if file.is_empty() {

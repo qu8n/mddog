@@ -24,6 +24,20 @@ pub struct Block {
     pub height: f64,
 }
 
+/// How the page is laid out. Widths are in CSS pixels, and `scale` is device pixels per CSS pixel.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Frame {
+    pub width: f64,
+    pub max_width: f64,
+    pub scale: f64,
+    /// Long code lines wrap in place of scrolling sideways.
+    pub wrap: bool,
+    /// Source line numbers show left of the text.
+    pub gutter: bool,
+    /// How many source lines come before line 1, as a code file's added fence does.
+    pub line_shift: u32,
+}
+
 /// `[x, y, w, h]` in CSS pixels.
 pub type Rect = [f64; 4];
 
@@ -78,9 +92,7 @@ pub struct Snapshot<B> {
 }
 
 pub struct Engine {
-    width: Cell<f64>,
-    max_width: Cell<f64>,
-    pub scale: Cell<f64>,
+    frame: Cell<Frame>,
     smooth: bool,
     display_p3: Cell<bool>,
     offline: Cell<bool>,
@@ -93,9 +105,6 @@ struct State {
     th: Theme,
     doc: Option<Doc>,
     images: Images,
-    wrap: bool,
-    gutter: bool,
-    line_shift: u32,
     toggled: HashSet<usize>,
     /// Zoomed diagrams, by index.
     views: HashMap<usize, View>,
@@ -139,9 +148,6 @@ impl Engine {
             th: Theme::new(crate::theme::builtin("github-light").unwrap_or_else(|| unreachable!())),
             doc: None,
             images: Images::new(".".into()),
-            wrap: false,
-            gutter: false,
-            line_shift: 0,
             toggled: HashSet::new(),
             views: HashMap::new(),
             pan: None,
@@ -155,9 +161,7 @@ impl Engine {
             grip: 0.0,
         };
         Engine {
-            width: Cell::new(width),
-            max_width: Cell::new(f64::INFINITY),
-            scale: Cell::new(scale),
+            frame: Cell::new(Frame { width, max_width: f64::INFINITY, scale, wrap: false, gutter: false, line_shift: 0 }),
             smooth,
             display_p3: Cell::new(false),
             offline: Cell::new(false),
@@ -166,7 +170,8 @@ impl Engine {
         }
     }
 
-    pub fn load(&self, src: &str, base: &Path, wrap: bool, th: &crate::theme::Theme, callouts: doc::Callouts) {
+    pub fn load(&self, src: &str, base: &Path, frame: Frame, th: &crate::theme::Theme, callouts: doc::Callouts) {
+        self.frame.set(frame);
         let mut st = self.st.borrow_mut();
         crate::trace::mark("parse start");
         st.th = Theme::new(th);
@@ -193,7 +198,6 @@ impl Engine {
             });
             crate::trace::mark("code highlighted");
         }
-        st.wrap = wrap;
         st.toggled.clear();
         st.views.clear();
         st.sel = None;
@@ -209,14 +213,15 @@ impl Engine {
 
     fn relayout_at(&self, st: &mut State, ratio: f32) {
         let Some(doc) = st.doc.take() else { return };
+        let f = self.frame.get();
         let o = Opts {
-            width: (self.width.get() * self.scale.get()) as f32,
-            scale: self.scale.get() as f32,
-            max_width: (self.max_width.get() * self.scale.get()) as f32,
-            wrap_code: st.wrap,
+            width: (f.width * f.scale) as f32,
+            scale: f.scale as f32,
+            max_width: (f.max_width * f.scale) as f32,
+            wrap_code: f.wrap,
             toggled: st.toggled.clone(),
-            gutter: st.gutter,
-            line_shift: st.line_shift,
+            gutter: f.gutter,
+            line_shift: f.line_shift,
         };
         let before = st.page.diagrams.len();
         let scrolled: Vec<f32> = st.ov.hoff.iter().zip(&st.page.hscroll).map(|(o, h)| (o - h.start) * ratio).collect();
@@ -281,38 +286,30 @@ impl Engine {
         self.still.set(on);
     }
 
-    /// Sizes the page for the `load` that follows, without laying out the old one.
-    pub fn set_size(&self, scale: f64, width: f64, max_width: f64) {
-        self.scale.set(scale);
-        self.width.set(width);
-        self.max_width.set(max_width);
+    pub fn frame(&self) -> Frame {
+        self.frame.get()
     }
 
-    pub fn rescale(&self, scale: f64, width: f64, max_width: f64) {
-        let ratio = (scale / self.scale.get()) as f32;
-        self.set_size(scale, width, max_width);
-        let mut st = self.st.borrow_mut();
-        // Sideways offsets are in layout pixels, so they scale with the page to stay on the same text.
-        self.relayout_at(&mut st, ratio);
-    }
-
-    pub fn resize(&self, width: f64, max_width: f64) {
-        if (width - self.width.get()).abs() < 0.5 && (max_width == self.max_width.get() || (max_width - self.max_width.get()).abs() < 0.5) {
-            return;
+    /// Lays the loaded page out again, unless `frame` is the one it already has.
+    pub fn lay_out(&self, frame: Frame) {
+        let old = self.frame.replace(frame);
+        if old != frame {
+            // Sideways offsets are in layout pixels, so they scale with the page to stay on the same text.
+            self.relayout_at(&mut self.st.borrow_mut(), (frame.scale / old.scale) as f32);
         }
-        self.width.set(width);
-        self.max_width.set(max_width);
-        let mut st = self.st.borrow_mut();
-        self.relayout(&mut st);
+    }
+
+    fn scale(&self) -> f64 {
+        self.frame.get().scale
     }
 
     /// Draws `h` CSS pixels of the page from `y`, at `scale`, into a buffer of the size `alloc` is asked for.
     pub fn snapshot<B: DerefMut<Target = [u8]>>(&self, y: f64, h: f64, scale: f64, alloc: impl FnOnce(usize) -> Option<B>) -> Option<Snapshot<B>> {
-        let (width, height) = ((self.width.get() * scale).round() as usize, (h * scale).round() as usize);
+        let (width, height) = ((self.frame.get().width * scale).round() as usize, (h * scale).round() as usize);
         let mut rgba = alloc(width * height * 4)?;
         let dst = rgba.get_mut(..width * height * 4)?;
         let mut st = self.st.borrow_mut();
-        let s = self.scale.get() as f32;
+        let s = self.scale() as f32;
         let (top, bottom) = (y as f32 * s, (y + h) as f32 * s);
         let page = &st.page;
         // Some fonts draw outside the line's box: stacked accents above it, and tall math or Urdu below.
@@ -320,7 +317,7 @@ impl Engine {
         let items: Vec<u32> = page.items.iter().enumerate().filter(|(_, it)| near(it)).map(|(i, _)| i as u32).collect();
         let State { fonts, page, th, ov, .. } = &mut *st;
         let cx = Ctx { page, th, scale: s, ov, smooth: self.smooth, display_p3: self.display_p3.get(), buttons: !self.still.get() };
-        raster::render_into(fonts, &cx, top, height, width, &items, scale / self.scale.get(), dst);
+        raster::render_into(fonts, &cx, top, height, width, &items, scale / self.scale(), dst);
         Some(Snapshot { width, height, rgba })
     }
 
@@ -336,7 +333,7 @@ impl Engine {
     }
 
     fn css(&self, r: (f32, f32, f32, f32)) -> Rect {
-        let s = self.scale.get();
+        let s = self.scale();
         [f64::from(r.0) / s, f64::from(r.1) / s, f64::from(r.2) / s, f64::from(r.3) / s]
     }
 
@@ -356,7 +353,7 @@ impl Engine {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
         let Some(d) = st.page.diagrams.get(i) else { return out };
-        let s = self.scale.get() as f32;
+        let s = self.scale() as f32;
         let y = top as f32 * s;
         let h = (height as f32 * s).min(st.page.h - y).max(0.0);
         let pad = 16.0 * s;
@@ -398,7 +395,7 @@ impl Engine {
         let d = st.page.diagrams.get(i)?;
         let frame = d.zoom.as_ref()?.frame;
         let (fit, size) = (d.fit, d.tree.size());
-        let z = z.min(d.max_zoom(self.scale.get() as f32));
+        let z = z.min(d.max_zoom(self.scale() as f32));
         if z <= fit * 1.001 {
             st.views.remove(&i);
             return self.show(st, i);
@@ -449,19 +446,19 @@ impl Engine {
 
     /// The full rows a button is on: its label is drawn beside it.
     fn btn_rect(&self, st: &State, b: usize) -> Rect {
-        let s = self.scale.get() as f32;
+        let s = self.scale() as f32;
         let b = &st.page.buttons[b];
         self.css((0.0, b.y - 4.0 * s, st.page.w, b.h + 8.0 * s))
     }
 
     fn px(&self, v: f64) -> f32 {
-        (v * self.scale.get()) as f32
+        (v * self.scale()) as f32
     }
 
     pub fn layout(&self) -> Layout {
         let st = self.st.borrow();
         let p = &st.page;
-        let s = self.scale.get();
+        let s = self.scale();
         Layout {
             blocks: p.blocks.iter().map(|b| Block { start: b.start, end: b.end, top: f64::from(b.top) / s, height: f64::from(b.h) / s }).collect(),
             texts: p.blocks.iter().map(|b| p.text_str(b.tx.0, b.tx.1.min(b.tx.0 + 200))).collect(),
@@ -500,7 +497,7 @@ impl Engine {
         let r = match_rects(st, a, b).into_iter().next()?;
         let k = usize::from(r.4).checked_sub(1)?;
         let (hs, off) = (&st.page.hscroll[k], st.ov.hoff[k]);
-        let pad = 16.0 * self.scale.get() as f32;
+        let pad = 16.0 * self.scale() as f32;
         let (x0, x1) = (r.0 - hs.x, r.0 + r.2 - hs.x);
         let want = if x0 < off {
             x0 - pad
@@ -563,14 +560,14 @@ impl Engine {
         for l in &st.page.links {
             if let Some(r) = visible((l.x + dx(&st, l.clip), l.y, l.w, l.h), l.clip) {
                 let e = best.entry(l.link).or_insert(r);
-                if r.3 > e.3 + self.scale.get() as f32 {
+                if r.3 > e.3 + self.scale() as f32 {
                     *e = r;
                 }
             }
         }
         let mut out: Vec<(f32, f32, f32, f32)> = best.into_values().collect();
         out.extend(st.page.buttons.iter().filter(|b| b.w > 0.0 && !b.off).filter_map(|b| visible((b.x, b.y, b.w, b.h), 0)));
-        let marker = 12.0 * self.scale.get() as f32;
+        let marker = 12.0 * self.scale() as f32;
         out.extend(st.page.toggles.iter().filter_map(|t| visible((t.0, t.1, t.2.min(marker), t.3), 0)));
         out.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.total_cmp(&b.0)));
         out.into_iter().map(|r| self.css(r)).collect()
@@ -579,7 +576,7 @@ impl Engine {
     pub fn set_labels(&self, labels: &[(Rect, String, usize)], top: f64, height: f64) -> Vec<Rect> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        let s = self.scale.get() as f32;
+        let s = self.scale() as f32;
         let f = Label::font(s);
         let (a, d) = st.fonts.ascent_descent(f);
         let mut out: Vec<Rect> = st.ov.labels.iter().map(|l| self.css(l.bounds(s))).collect();
@@ -607,14 +604,14 @@ impl Engine {
         let st = self.st.borrow();
         let id = id.to_lowercase();
         let y = st.page.anchors.get(&id).copied().or_else(|| st.page.anchors.get(&doc::slug(&id)).copied())?;
-        Some(f64::from(y) / self.scale.get()).filter(|y| *y >= 0.0)
+        Some(f64::from(y) / self.scale()).filter(|y| *y >= 0.0)
     }
 
     pub fn code_line_y(&self, block: usize, line: u32) -> Option<f64> {
         let st = self.st.borrow();
         let tops = st.page.code_lines.get(block)?;
         let i = (line.max(1) as usize - 1).min(tops.len().checked_sub(1)?);
-        Some(f64::from(tops[i]) / self.scale.get())
+        Some(f64::from(tops[i]) / self.scale())
     }
 
     /// Changes the selection. Returns how many rects the old selection had, then its rects and the new one's.
@@ -663,7 +660,7 @@ impl Engine {
     pub fn code_grab(&self, x: f64, y: f64, slack: f64) -> Option<Vec<Rect>> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        let s = self.scale.get() as f32;
+        let s = self.scale() as f32;
         st.held = None;
         st.pan = None;
         let (x, y, slack) = (self.px(x), self.px(y), self.px(slack));
@@ -730,7 +727,7 @@ impl Engine {
 
     /// The wide blocks' sideways offsets in CSS pixels, in page order, for `code_restore`, which may run at another scale.
     pub fn code_positions(&self) -> Vec<f32> {
-        let s = self.scale.get() as f32;
+        let s = self.scale() as f32;
         let st = self.st.borrow();
         st.ov.hoff.iter().zip(&st.page.hscroll).map(|(o, h)| (o - h.start) / s).collect()
     }
@@ -740,30 +737,10 @@ impl Engine {
         let st = &mut *st;
         for (i, &v) in saved.iter().enumerate() {
             if let (Some(o), Some(h)) = (st.ov.hoff.get_mut(i), st.page.hscroll.get(i)) {
-                *o = (h.start + v * self.scale.get() as f32).clamp(0.0, h.max);
+                *o = (h.start + v * self.scale() as f32).clamp(0.0, h.max);
             }
         }
         self.overlay(st);
-    }
-
-    pub fn set_wrap(&self, wrap: bool) {
-        let mut st = self.st.borrow_mut();
-        st.wrap = wrap;
-        self.relayout(&mut st);
-    }
-
-    pub fn set_line_shift(&self, lines: u32) {
-        self.st.borrow_mut().line_shift = lines;
-    }
-
-    /// Shows or hides the source line numbers.
-    pub fn set_gutter(&self, on: bool) {
-        let mut st = self.st.borrow_mut();
-        if st.gutter == on {
-            return;
-        }
-        st.gutter = on;
-        self.relayout(&mut st);
     }
 
     pub fn press(&self, x: f64, y: f64) -> Press {
@@ -822,11 +799,11 @@ impl Engine {
     }
 
     fn thumb(&self, st: &State, i: usize) -> (f32, f32) {
-        st.page.hscroll[i].thumb(st.ov.hoff[i], self.scale.get() as f32)
+        st.page.hscroll[i].thumb(st.ov.hoff[i], self.scale() as f32)
     }
 
     fn bar_set(&self, st: &mut State, i: usize, x: f32) {
-        let (tx, tw, thumb) = st.page.hscroll[i].track(self.scale.get() as f32);
+        let (tx, tw, thumb) = st.page.hscroll[i].track(self.scale() as f32);
         let r = ((x - tx - thumb / 2.0) / (tw - thumb).max(1.0)).clamp(0.0, 1.0);
         st.ov.hoff[i] = r * st.page.hscroll[i].max;
         self.overlay(st);

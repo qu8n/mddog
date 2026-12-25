@@ -65,6 +65,7 @@ The pty tests need the bigger `--shm-size`, and the render tests need the fonts.
 | `reference/export-grammars.mjs` | Rebuilds `assets/textmate/` from starry-night |
 | `reference/colrv1-font.py` | Rebuilds `fixtures/colrv1.ttf`, the color font the Linux text tests draw |
 | `reference/bench/` | Benchmarks the viewer. `viewer.py` explains the setup |
+| `reference/look.sh` | Lists the fixtures that a change draws differently than `main`, with a picture of each before and after |
 | `reference/probes/langs.md` | Code samples in many languages, for highlight checks |
 
 For a benchmark, alternate old and new builds, and report medians of 10 or more rounds. Don't export `XDG_CONFIG_HOME`: herdr keeps its socket under it, so every call misses the test session.

@@ -7,7 +7,7 @@ use mddog::render::engine::{Engine, Pointer, Press, Rect, Select};
 
 fn page(src: &str, width: f64) -> Engine {
     let e = Engine::new(width, 2.0, false);
-    e.load(src, std::path::Path::new("."), false, mddog::theme::builtin("github-dark").unwrap(), mddog::render::doc::Callouts::Github);
+    e.load(src, std::path::Path::new("."), e.frame(), mddog::theme::builtin("github-dark").unwrap(), mddog::render::doc::Callouts::Github);
     e
 }
 
@@ -558,9 +558,9 @@ fn c2_scroll_below_view() {
 fn c3_wrap_removes_bar() {
     let e = page(&wide(1), 600.0);
     let (_, by) = bar(&e);
-    e.set_wrap(true);
+    e.lay_out(mddog::render::engine::Frame { wrap: true, ..e.frame() });
     assert!(e.code_grab(300.0, by, 0.0).is_none());
-    e.set_wrap(false);
+    e.lay_out(mddog::render::engine::Frame { wrap: false, ..e.frame() });
     let (_, by) = bar(&e);
     assert!(e.code_grab(300.0, by, 0.0).is_some(), "unwrapping gives the bar back");
 }

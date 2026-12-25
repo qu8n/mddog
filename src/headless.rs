@@ -1,22 +1,20 @@
-use std::collections::VecDeque;
-use std::io::Write;
+use std::collections::{HashSet, VecDeque};
+use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
-use std::sync::mpsc;
-use std::thread::ScopedJoinHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
-use crate::render::engine::{Engine, Snapshot};
+use crate::render::engine::Snapshot;
+use crate::render_once::{Page, read};
 use crate::term;
 use crate::term::kitty;
 use crate::watch;
 
-const PROTOCOL: u32 = 1;
+const PROTOCOL: u32 = 2;
 const TILE_ROWS: u32 = 100;
 /// The desktop pane's cell in CSS px. register.tsx draws a column as `MDD_COLUMN_PX`, so the two change together.
 const PANE_CELL: (f64, f64) = (8.0, 16.0);
-/// How long remote images may take. A slower one shows as failed in the tiles.
-const REMOTE_LIMIT: Duration = Duration::from_secs(4);
-const ENCODERS: usize = 4;
 /// Rows per WebP tile: 160 CSS px at the 16 px row, a fine step for the desktop pane's window of tiles, so
 /// little of its 262,144 characters goes to tiles mostly out of view.
 const WEBP_ROWS: u32 = 10;
@@ -28,13 +26,17 @@ const WEBP_SMALL_MAX: usize = 20_000;
 /// A tile under this is text: no lossy copy can save enough to matter.
 const WEBP_LOSSY_FROM: usize = 12_000;
 
+enum Event {
+    /// The file or the config changed.
+    Changed,
+    Want(Vec<u32>),
+    Drawn(u64, Result<OutTile, String>),
+    Closed,
+}
+
 pub fn run(file: PathBuf, cols: u16, webp: bool) -> i32 {
     let desktop = std::thread::spawn(crate::appearance::desktop_dark);
     std::thread::spawn(crate::render::svg::warm);
-    if let Some(m) = crate::render::text::missing_fonts() {
-        eprintln!("mdd: {m}");
-        return 1;
-    }
     let dir = crate::tmp::tiles_dir();
     if let Err(e) = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&dir) {
         eprintln!("mdd: can't make {}: {}", dir.display(), crate::error::io(&e));
@@ -50,91 +52,114 @@ pub fn run(file: PathBuf, cols: u16, webp: bool) -> i32 {
         });
     }
     let (tx, rx) = mpsc::channel();
-    let reload = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reload = Arc::new(AtomicBool::new(false));
     if let Ok(mut signals) = signal_hook::iterator::Signals::new([libc::SIGUSR1]) {
         let (tx, reload) = (tx.clone(), reload.clone());
         std::thread::spawn(move || {
             for _ in signals.forever() {
-                reload.store(true, std::sync::atomic::Ordering::SeqCst);
-                if tx.send(()).is_err() {
+                reload.store(true, Ordering::SeqCst);
+                if tx.send(Event::Changed).is_err() {
                     break;
                 }
             }
         });
     }
+    let changed = tx.clone();
     let Some(_watcher) = watch::spawn(&file, move || {
-        let _ = tx.send(());
+        let _ = changed.send(Event::Changed);
     }) else {
         let _ = std::fs::remove_dir_all(&dir);
         eprintln!("mdd: can't watch {} for changes", term::printable(&file.display().to_string()));
         return 1;
     };
-    let display = crate::term::screen::display_scale();
-    let engine = Engine::new(800.0, display * crate::term::screen::zoom(), crate::config::font_smoothing());
-    let mut shown = crate::appearance::Shown::new(&crate::config::get().themes);
-    if let Ok(Some(dark)) = desktop.join() {
-        shown.set_host(dark);
-    }
-    let scale = engine.scale.get();
-    // The desktop pane, which asks for WebP, lays the page out at its own cell, whatever terminal Claude Code was
-    // started from.
-    let (cell_w, cell_h) = if webp { ((PANE_CELL.0 * display) as u32, (PANE_CELL.1 * display) as u32) } else { cell_size(display).unwrap_or_else(|| term::fallback_cell(display)) };
-    let mut r = Renderer { engine, shown, file, dir, scale, cell_w, cell_h, cols: u32::from(cols), round: 0, stamp: None, gone: false, webp };
-    let mut swept = false;
-    let code = loop {
-        if reload.swap(false, std::sync::atomic::Ordering::SeqCst) {
-            match crate::config::reload() {
-                Ok(c) => {
-                    r.shown.adopt(c.themes);
-                    r.stamp = None;
+    let asks = tx.clone();
+    std::thread::spawn(move || {
+        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+            match serde_json::from_str::<Ask>(&line) {
+                Ok(a) => {
+                    let _ = asks.send(Event::Want(a.want));
                 }
-                Err(e) => eprintln!("mdd: config: {e}"),
+                Err(e) => eprintln!("mdd: can't read the request: {e}"),
             }
         }
-        if let Err(e) = r.render() {
+        let _ = asks.send(Event::Closed);
+    });
+    // The desktop pane, which asks for WebP, lays the page out at its own cell, whatever terminal Claude Code was
+    // started from.
+    let page = match Page::open(desktop.join().ok().flatten(), webp.then_some(PANE_CELL)) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&dir);
             eprintln!("mdd: {e}");
-            r.drop_rounds(|g| g > r.round);
+            return 1;
         }
-        // Claude Code SIGKILLs this process on each width change, so the sweep is what removes the old tile folders.
-        if !std::mem::replace(&mut swept, true) {
-            crate::sweep::spawn();
-        }
-        if r.gone {
-            break 0;
-        }
-        if rx.recv().is_err() {
-            break 0;
-        }
-        while rx.recv_timeout(Duration::from_millis(50)).is_ok() {}
     };
+    let workers = std::thread::available_parallelism().map_or(4, usize::from);
+    let mut r = Renderer {
+        page,
+        file,
+        dir,
+        cols: u32::from(cols),
+        webp,
+        tx,
+        reload,
+        workers,
+        round: 0,
+        rows: 0,
+        stamp: None,
+        want: Vec::new(),
+        queue: VecDeque::new(),
+        asked: HashSet::new(),
+        busy: 0,
+        held: None,
+        open: true,
+    };
+    r.refresh();
+    // Claude Code SIGKILLs this process on each width change, so the sweep is what removes the old tile folders.
+    crate::sweep::spawn();
+    while r.open {
+        let next = if r.busy < r.workers && !r.queue.is_empty() { rx.try_recv().ok() } else { rx.recv().ok() };
+        match next {
+            Some(Event::Changed) => {
+                while let Ok(e) = rx.recv_timeout(Duration::from_millis(50)) {
+                    r.take(e);
+                }
+                if r.open {
+                    r.refresh();
+                }
+            }
+            Some(e) => r.take(e),
+            None => r.draw_next(),
+        }
+    }
     let _ = std::fs::remove_dir_all(&r.dir);
-    code
-}
-
-fn encoded(h: Option<ScopedJoinHandle<Result<(), String>>>) -> Result<(), String> {
-    h.map_or(Ok(()), |h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-}
-
-pub fn cell_size(scale: f64) -> Option<(u32, u32)> {
-    let tty = std::fs::File::open("/dev/tty").ok()?;
-    term::size_of(std::os::fd::AsRawFd::as_raw_fd(&tty)).cell_px(scale)
+    0
 }
 
 struct Renderer {
-    engine: Engine,
-    shown: crate::appearance::Shown,
+    page: Page,
     file: PathBuf,
     dir: PathBuf,
-    scale: f64,
-    cell_w: u32,
-    cell_h: u32,
     cols: u32,
-    round: u64,
-    stamp: Option<Vec<u8>>,
-    gone: bool,
     /// WebP tiles sized for the desktop app's `Svg` element, instead of PNG tiles for a terminal. Text tiles are
-    /// lossless; pictures and small copies can be lossy (see `webp_tiles`).
+    /// lossless; pictures and small copies can be lossy (see `webp_tile`).
     webp: bool,
+    tx: mpsc::Sender<Event>,
+    reload: Arc<AtomicBool>,
+    /// The most tiles that encode at once.
+    workers: usize,
+    round: u64,
+    rows: u32,
+    stamp: Option<Vec<u8>>,
+    /// The client's last request: tiles by number, the most urgent first.
+    want: Vec<u32>,
+    queue: VecDeque<u32>,
+    /// The tiles of this round that were drawn or are being drawn.
+    asked: HashSet<u32>,
+    busy: usize,
+    /// After a change, the tiles that wait for the rest of `want`, so the client swaps pages without a blank.
+    held: Option<Vec<OutTile>>,
+    open: bool,
 }
 
 impl Renderer {
@@ -147,129 +172,136 @@ impl Renderer {
         }
     }
 
-    fn render(&mut self) -> Result<(), String> {
-        let last = self.stamp.take();
-        let bytes = std::fs::read(&self.file).map_err(|e| format!("{}: {}", term::printable(&self.file.display().to_string()), crate::error::io(&e)))?;
-        if last.as_ref() == Some(&bytes) {
-            self.stamp = last;
-            return Ok(());
-        }
-        let width_px = self.cols * self.cell_w;
-        self.engine.resize(f64::from(width_px) / self.scale, f64::from(crate::config::get().max_width.px(self.cell_w)) / self.scale);
-        self.engine.load(&String::from_utf8_lossy(&bytes), &crate::render::images::base_dir(&self.file, false), false, self.shown.theme(), crate::config::get().callouts);
-        if self.engine.pending_images() > 0 {
-            self.engine.wait_images(REMOTE_LIMIT);
-        }
-        let bottom = self.engine.layout().height;
-        let rows = ((bottom * self.scale).ceil() as u32).div_ceil(self.cell_h).max(1);
-        let round = self.round + 1;
-        let tile_rows = TILE_ROWS.min(kitty::tile_rows(width_px, self.cell_h)).max(1);
-        let tiles = if self.webp {
-            self.webp_tiles(round, rows)?
-        } else {
-            // PNG encoding takes as long as a snapshot, so it runs on other threads while the next snapshot is taken.
-            std::thread::scope(|s| {
-                let mut tiles = Vec::new();
-                let mut encoding = VecDeque::new();
-                let mut top = 0;
-                while top < rows {
-                    let n = tile_rows.min(rows - top);
-                    let bmp = self.snapshot(f64::from(top * self.cell_h) / self.scale, f64::from(n * self.cell_h) / self.scale, self.scale)?;
-                    let path = self.dir.join(format!("{round}-{}.png", tiles.len()));
-                    tiles.push(OutTile { picture: Picture { file: path.clone(), size: None }, rows: n, small: None });
-                    if encoding.len() == ENCODERS {
-                        encoded(encoding.pop_front())?;
-                    }
-                    encoding.push_back(s.spawn(move || write_png(&bmp, &path)));
-                    top += n;
-                }
-                encoding.into_iter().try_for_each(|h| encoded(Some(h)))?;
-                Ok::<_, String>(tiles)
-            })?
-        };
-        self.round = round;
-        let keep = kitty::storage_limit(term::herdr_by_env(), term::rex_by_env()) / kitty::TILE_BYTES;
-        let line = serde_json::to_string(&Out { protocol: PROTOCOL, keep, tiles }).map_err(|e| e.to_string())?;
-        let mut out = std::io::stdout().lock();
-        if writeln!(out, "{line}").and_then(|()| out.flush()).is_err() {
-            self.gone = true;
-        }
-        self.drop_rounds(|g| g + 1 < self.round);
-        self.stamp = Some(bytes);
-        Ok(())
+    fn tile_rows(&self) -> u32 {
+        if self.webp { WEBP_ROWS } else { TILE_ROWS.min(kitty::tile_rows(self.cols * self.page.cell.0, self.page.cell.1)).max(1) }
     }
 
-    fn snapshot(&self, y: f64, h: f64, scale: f64) -> Result<Tile, String> {
-        self.engine.snapshot(y, h, scale, |n| Some(vec![0; n])).ok_or_else(|| "can't draw the page".to_string())
-    }
-
-    /// Cuts the page into WebP tiles of `WEBP_ROWS` rows, halving a tile whose file would not fit one
-    /// desktop `Svg` (its base64 under 131,072 characters with the markup around it). Each tile also gets a
-    /// `small` copy at 1x, a quarter of the pixels: one drawing holds 262,144 characters, which
-    /// dense text or pictures in a tall pane outgrow, so the plugin draws small copies where sharp ones don't fit.
-    /// A snapshot takes a few milliseconds and encoding up to a hundred times that, so tiles encode on other
-    /// threads while the next are taken, each taken as if the tiles above it fit. A tile that doesn't drops the
-    /// tiles after it and is taken again at half the rows, and the tiles after it go one at a time until one fits
-    /// whole: a big picture would drop every guess.
-    fn webp_tiles(&self, round: u64, rows: u32) -> Result<Vec<OutTile>, String> {
-        let workers = std::thread::available_parallelism().map_or(ENCODERS, usize::from);
-        let mut ahead = workers;
-        std::thread::scope(|s| {
-            let mut tiles = Vec::new();
-            let mut encoding = VecDeque::new();
-            let (mut top, mut n) = (0, WEBP_ROWS);
-            loop {
-                if top < rows && encoding.len() < ahead {
-                    let at = n.min(rows - top);
-                    let (y, h) = (f64::from(top * self.cell_h) / self.scale, f64::from(at * self.cell_h) / self.scale);
-                    let bmp = self.snapshot(y, h, self.scale)?;
-                    let low = self.snapshot(y, h, fallback_scale(self.scale))?;
-                    encoding.push_back((top, at, s.spawn(move || webp_tile(&bmp, &low, at == 1))));
-                    (top, n) = (top + at, WEBP_ROWS);
-                    continue;
+    fn refresh(&mut self) {
+        if self.reload.swap(false, Ordering::SeqCst) {
+            match crate::config::reload() {
+                Ok(c) => {
+                    self.page.shown.adopt(c.themes);
+                    self.stamp = None;
                 }
-                let Some((at, got, h)) = encoding.pop_front() else { break };
-                let Some(t) = h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))? else {
-                    // Wait out the dropped tiles, or each halving adds threads that starve the snapshots.
-                    for (_, _, h) in encoding.drain(..) {
-                        let _ = h.join();
-                    }
-                    (top, n, ahead) = (at, got.div_ceil(2), 1);
-                    continue;
-                };
-                if got == WEBP_ROWS {
-                    ahead = workers;
-                }
-                let path = self.dir.join(format!("{round}-{}.webp", tiles.len()));
-                let small = self.dir.join(format!("{round}-{}s.webp", tiles.len()));
-                for (p, b) in [(&path, &t.sharp), (&small, &t.small)] {
-                    std::fs::write(p, b).map_err(|e| format!("can't write {}: {}", p.display(), crate::error::io(&e)))?;
-                }
-                tiles.push(OutTile {
-                    picture: Picture { file: path, size: Some(Size { width: t.width, height: t.height, bytes: t.sharp.len() }) },
-                    rows: got,
-                    small: Some(Picture { file: small, size: Some(Size { width: t.small_width, height: t.small_height, bytes: t.small.len() }) }),
-                });
+                Err(e) => eprintln!("mdd: config: {e}"),
             }
-            Ok(tiles)
-        })
+        }
+        let last = self.stamp.take();
+        let bytes = match read(&self.file) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("mdd: {e}");
+                return;
+            }
+        };
+        if last.as_ref() != Some(&bytes) {
+            self.rows = self.page.lay_out(&bytes, &self.file, self.cols, &self.page.shown);
+            self.round += 1;
+            self.asked.clear();
+            self.held = Some(Vec::new());
+            self.enqueue();
+            self.release();
+        }
+        self.stamp = Some(bytes);
+    }
+
+    fn enqueue(&mut self) {
+        let count = self.rows.div_ceil(self.tile_rows());
+        self.queue = self.want.iter().copied().filter(|i| *i < count && !self.asked.contains(i)).collect();
+    }
+
+    fn take(&mut self, e: Event) {
+        match e {
+            Event::Changed => {}
+            Event::Closed => self.open = false,
+            Event::Want(want) => {
+                self.want = want;
+                self.enqueue();
+                self.release();
+            }
+            Event::Drawn(round, tile) => {
+                self.busy -= 1;
+                if round == self.round {
+                    match (tile, &mut self.held) {
+                        (Ok(t), Some(held)) => held.push(t),
+                        (Ok(t), None) => self.print(vec![t]),
+                        (Err(e), _) => eprintln!("mdd: {e}"),
+                    }
+                }
+                self.release();
+            }
+        }
+    }
+
+    fn release(&mut self) {
+        if self.queue.is_empty()
+            && self.busy == 0
+            && let Some(tiles) = self.held.take()
+        {
+            self.print(tiles);
+            self.drop_rounds(|g| g + 1 < self.round);
+        }
+    }
+
+    fn draw_next(&mut self) {
+        let Some(i) = self.queue.pop_front() else { return };
+        self.asked.insert(i);
+        self.busy += 1;
+        let (round, step) = (self.round, self.tile_rows());
+        let (top, n) = (i * step, step.min(self.rows - i * step));
+        let shots = self.page.draw(top, n, self.page.scale).and_then(|bmp| {
+            let low = self.webp.then(|| self.page.draw(top, n, fallback_scale(self.page.scale))).transpose()?;
+            Ok((bmp, low))
+        });
+        let (tx, dir) = (self.tx.clone(), self.dir.clone());
+        // Encoding takes as long as a snapshot or longer, so it runs on other threads while the next is taken.
+        std::thread::spawn(move || {
+            let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| shots.and_then(|(bmp, low)| encode(&dir, round, i, &bmp, low.as_ref()))));
+            let _ = tx.send(Event::Drawn(round, done.unwrap_or_else(|_| Err("can't encode a tile".into()))));
+        });
+    }
+
+    fn print(&mut self, tiles: Vec<OutTile>) {
+        let (w, h) = self.page.cell;
+        let keep = kitty::storage_limit(term::herdr_by_env(), term::rex_by_env()) / kitty::TILE_BYTES;
+        let line = Out { protocol: PROTOCOL, keep, page: self.round, rows: self.rows, tile_rows: self.tile_rows(), width: self.cols * w, row_height: h, tiles };
+        let mut out = std::io::stdout().lock();
+        if writeln!(out, "{}", serde_json::to_string(&line).unwrap_or_default()).and_then(|()| out.flush()).is_err() {
+            self.open = false;
+        }
     }
 }
 
-/// One line of standard output per render. The plugin's `register.tsx` reads it, so the two change together.
+/// One line of standard input: the tiles to draw, by number, the most urgent first. It replaces the request before
+/// it, so tiles the client scrolled past are never drawn.
+#[derive(serde::Deserialize)]
+struct Ask {
+    want: Vec<u32>,
+}
+
+/// One line of standard output: the page, with the tiles drawn since the last line. The plugin's `register.tsx`
+/// reads it, so the two change together.
 #[derive(serde::Serialize)]
+#[serde(rename_all = "camelCase")]
 struct Out {
     protocol: u32,
     /// How many tiles the terminal keeps at once.
     keep: usize,
+    /// Goes up when the page changed, and the tiles of the page before are out of date.
+    page: u64,
+    rows: u32,
+    tile_rows: u32,
+    /// In pixels of a full-size tile, like `row_height`.
+    width: u32,
+    row_height: u32,
     tiles: Vec<OutTile>,
 }
 
 #[derive(serde::Serialize)]
 struct OutTile {
+    tile: u32,
     #[serde(flatten)]
     picture: Picture,
-    rows: u32,
     /// A copy at 1x, for the desktop app to draw where sharp tiles don't fit. WebP only.
     #[serde(skip_serializing_if = "Option::is_none")]
     small: Option<Picture>,
@@ -290,65 +322,76 @@ struct Size {
     bytes: usize,
 }
 
-struct WebpTile {
-    sharp: Vec<u8>,
+fn encode(dir: &Path, round: u64, i: u32, bmp: &Tile, low: Option<&Tile>) -> Result<OutTile, String> {
+    let save = |name: String, bytes: &[u8]| {
+        let file = dir.join(name);
+        std::fs::write(&file, bytes).map_err(|e| format!("can't write {}: {}", file.display(), crate::error::io(&e)))?;
+        Ok::<_, String>(file)
+    };
+    let Some(low) = low else {
+        let png = kitty::png(bmp.width, bmp.height, &bmp.rgba).ok_or("can't encode PNG")?;
+        return Ok(OutTile { tile: i, picture: Picture { file: save(format!("{round}-{i}.png"), &png)?, size: None }, small: None });
+    };
+    let (sharp, small) = webp_tile(bmp, low)?;
+    let picture = |name: String, p: Webp| Ok::<_, String>(Picture { file: save(name, &p.bytes)?, size: Some(Size { width: p.width, height: p.height, bytes: p.bytes.len() }) });
+    Ok(OutTile { tile: i, picture: picture(format!("{round}-{i}.webp"), sharp)?, small: Some(picture(format!("{round}-{i}s.webp"), small)?) })
+}
+
+#[derive(Clone)]
+struct Webp {
+    bytes: Vec<u8>,
     width: usize,
     height: usize,
-    small: Vec<u8>,
-    small_width: usize,
-    small_height: usize,
 }
 
 fn fallback_scale(scale: f64) -> f64 {
     (scale / 2.0).max(1.0).min(scale)
 }
 
-/// Encodes a tile and its small copy, or returns `None` when the tile is too big for one `Svg` and `last` (one
-/// row, so it can't be halved) is false.
-fn webp_tile(bmp: &Tile, low: &Tile, last: bool) -> Result<Option<WebpTile>, String> {
-    let mut sharp = webp(bmp, None)?;
-    // A picture takes a third of its lossless bytes as lossy, text four fifths or more: only a picture
-    // goes lossy, so a pane full of one stays 2x within the desktop's 262,144 characters.
-    if sharp.len() > WEBP_LOSSY_FROM {
-        let lossy = webp(bmp, Some(75.0))?;
-        if lossy.len() * 10 <= sharp.len() * 6 {
-            sharp = lossy;
-        }
-    }
-    if sharp.len() > WEBP_MAX_BYTES && !last {
-        return Ok(None);
-    }
+/// Encodes a tile and its small copy.
+fn webp_tile(bmp: &Tile, low: &Tile) -> Result<(Webp, Webp), String> {
     // Lossless suits text and lossy suits pictures, at a third to a tenth of the other's bytes.
     let lossless = webp(low, None)?;
     let mut small = webp(low, Some(75.0))?;
-    if small.len() > lossless.len() {
+    if small.bytes.len() > lossless.bytes.len() {
         small = lossless;
     }
     // The plugin must fit the view in small copies, about seven tiles to a drawing.
-    if small.len() > WEBP_SMALL_MAX {
+    if small.bytes.len() > WEBP_SMALL_MAX {
         small = webp(low, Some(40.0))?;
     }
-    Ok(Some(WebpTile { sharp, width: bmp.width, height: bmp.height, small, small_width: low.width, small_height: low.height }))
+    let mut sharp = webp(bmp, None)?;
+    // A picture takes a third of its lossless bytes as lossy, text four fifths or more: only a picture
+    // goes lossy, so a pane full of one stays 2x within the desktop's 262,144 characters.
+    if sharp.bytes.len() > WEBP_LOSSY_FROM {
+        let lossy = webp(bmp, Some(75.0))?;
+        if lossy.bytes.len() * 10 <= sharp.bytes.len() * 6 {
+            sharp = lossy;
+        }
+    }
+    if sharp.bytes.len() > WEBP_MAX_BYTES {
+        sharp = webp(bmp, Some(40.0))?;
+    }
+    // One `Svg` can't hold it at any useful quality.
+    if sharp.bytes.len() > WEBP_MAX_BYTES {
+        sharp = small.clone();
+    }
+    Ok((sharp, small))
 }
 
 type Tile = Snapshot<Vec<u8>>;
 
-fn write_png(t: &Tile, path: &Path) -> Result<(), String> {
-    let png = kitty::png(t.width, t.height, &t.rgba).ok_or("can't encode PNG")?;
-    std::fs::write(path, png).map_err(|e| format!("can't write {}: {e}", path.display()))
-}
-
 /// WebP at libwebp's method 2: lossy at `quality` when given, else lossless. Lossless takes about a sixth of
-/// `write_png`'s bytes for a page of text, so a tile fits in the 128 KiB `Svg` source the Claude Code desktop
+/// a PNG's bytes for a page of text, so a tile fits in the 128 KiB `Svg` source the Claude Code desktop
 /// app draws; lossy is for pictures, and for the small copies it draws where sharp tiles don't fit.
-fn webp(t: &Tile, quality: Option<f32>) -> Result<Vec<u8>, String> {
+fn webp(t: &Tile, quality: Option<f32>) -> Result<Webp, String> {
     let mut cfg = webp::WebPConfig::new().map_err(|()| "can't set up the WebP encoder".to_string())?;
     cfg.lossless = i32::from(quality.is_none());
     // Lossless reads it as effort.
     cfg.quality = quality.unwrap_or(75.0);
     cfg.method = 2;
     let mem = webp::Encoder::from_rgba(&t.rgba[..], t.width as u32, t.height as u32).encode_advanced(&cfg).map_err(|e| format!("can't encode WebP: {e:?}"))?;
-    Ok(mem.to_vec())
+    Ok(Webp { bytes: mem.to_vec(), width: t.width, height: t.height })
 }
 
 #[cfg(test)]
@@ -383,28 +426,28 @@ mod tests {
     #[test]
     fn flat_tiles_stay_lossless_and_keep_the_small_size() {
         let (bmp, low) = (bitmap(800, 200, |_, _| [250, 250, 250, 255]), bitmap(400, 100, |_, _| [250, 250, 250, 255]));
-        let tile = webp_tile(&bmp, &low, false).unwrap().unwrap();
-        assert_eq!(tile.sharp, webp(&bmp, None).unwrap());
-        assert!(tile.sharp.len() < WEBP_LOSSY_FROM);
-        assert_eq!((tile.width, tile.height, tile.small_width, tile.small_height), (800, 200, 400, 100));
+        let (sharp, small) = webp_tile(&bmp, &low).unwrap();
+        assert_eq!(sharp.bytes, webp(&bmp, None).unwrap().bytes);
+        assert!(sharp.bytes.len() < WEBP_LOSSY_FROM);
+        assert_eq!((sharp.width, sharp.height, small.width, small.height), (800, 200, 400, 100));
     }
 
     #[test]
     fn pictures_go_lossy() {
         let px = |x: usize, y: usize| [(x / 4) as u8, (y + x / 8) as u8, 128u8.wrapping_add(noise(x * 7 + y * 13) % 24), 255];
         let (bmp, low) = (bitmap(600, 200, px), bitmap(300, 100, px));
-        let lossless = webp(&bmp, None).unwrap();
+        let lossless = webp(&bmp, None).unwrap().bytes;
         assert!(lossless.len() > WEBP_LOSSY_FROM, "the fixture must be big enough to try lossy");
-        let tile = webp_tile(&bmp, &low, false).unwrap().unwrap();
-        assert!(tile.sharp.len() * 10 <= lossless.len() * 6, "{} lossy against {} lossless", tile.sharp.len(), lossless.len());
+        let sharp = webp_tile(&bmp, &low).unwrap().0.bytes;
+        assert!(sharp.len() * 10 <= lossless.len() * 6, "{} lossy against {} lossless", sharp.len(), lossless.len());
     }
 
     #[test]
-    fn noise_too_big_for_one_svg_is_halved_unless_last() {
-        let px = |x: usize, y: usize| [noise(x + y * 1200), noise(x + y * 1200 + 1), noise(x + y * 1200 + 2), 255];
-        let (bmp, low) = (bitmap(1200, 400, px), bitmap(600, 200, px));
-        assert!(webp_tile(&bmp, &low, false).unwrap().is_none());
-        let last = webp_tile(&bmp, &low, true).unwrap().unwrap();
-        assert!(last.sharp.len() > WEBP_MAX_BYTES);
+    fn a_tile_never_outgrows_one_svg() {
+        // The widest tile, 255 columns, full of film grain.
+        let px = |x: usize, y: usize| [noise(x + y * 4080) % 128, noise(x + y * 4080 + 1) % 128, noise(x + y * 4080 + 2) % 128, 255];
+        let (sharp, small) = webp_tile(&bitmap(4080, 320, px), &bitmap(2040, 160, px)).unwrap();
+        assert_eq!((sharp.width, sharp.height), (2040, 160), "{} bytes", sharp.bytes.len());
+        assert!(sharp.bytes.len() <= WEBP_MAX_BYTES && small.bytes.len() <= WEBP_MAX_BYTES);
     }
 }

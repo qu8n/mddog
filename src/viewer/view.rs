@@ -17,7 +17,7 @@ use super::picker::{self, Area, Pick, Picker};
 use super::position;
 use super::preview::{self, Preview};
 use crate::appearance::{self, Shown};
-use crate::render::engine::{Engine, Layout, Pointer, Press, Rect, Select};
+use crate::render::engine::{Engine, Frame, Layout, Pointer, Press, Rect, Select};
 use crate::term::kitty::{self, Shm};
 use crate::term::screen;
 use crate::term::{self, Click, Input, Key, Probe, Size, Tty};
@@ -498,7 +498,6 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     }
     let first_scale = if cfg!(target_os = "macos") { screen::SCALE_GUESS } else { screen::display_scale() };
     let engine = Engine::new(800.0, first_scale * screen::zoom(), config::font_smoothing());
-    engine.set_gutter(config::get().line_numbers);
     trace::mark("engine created");
     engine.set_display_p3(probe.display_p3());
     match probe.dark {
@@ -529,7 +528,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     let size = tty.size();
     trace::mark("size read");
     let display = first_scale;
-    let scale = engine.scale.get();
+    let scale = engine.frame().scale;
     let (cell_w, cell_h) = probe.cell_px(size, display);
     if let Some(l) = &loader {
         l.tune(scale, (cell_w, cell_h), size, shown);
@@ -1024,13 +1023,8 @@ impl Viewer {
                 }
                 false
             }
-            Action::ToggleWrap => {
-                self.engine.set_wrap(self.app.wrap);
-                self.relayout();
-                false
-            }
-            Action::ToggleGutter => {
-                self.engine.set_gutter(self.app.gutter);
+            Action::ToggleWrap | Action::ToggleGutter => {
+                self.engine.lay_out(Frame { wrap: self.app.wrap, gutter: self.app.gutter, ..self.engine.frame() });
                 self.relayout();
                 false
             }
@@ -1642,7 +1636,6 @@ impl Viewer {
         self.app.keys = new.keys.clone();
         if old.line_numbers != new.line_numbers {
             self.app.gutter = new.line_numbers;
-            self.engine.set_gutter(new.line_numbers);
         }
         if let Some(p) = self.picker.as_mut() {
             p.configure(&old.file_list.preview, &new.file_list.preview);
@@ -1788,11 +1781,9 @@ impl Viewer {
         let theme = self.shown.theme();
         self.needs_clear |= !std::ptr::eq(theme, self.theme);
         self.theme = theme;
-        self.engine.set_size(self.scale, css_width, self.max_css());
         self.app.collapse();
         self.touched = false;
-        self.engine.set_line_shift(u32::from(self.code));
-        self.engine.load(&src, &base, self.app.wrap, theme, config::get().callouts);
+        self.engine.load(&src, &base, self.frame(css_width), theme, config::get().callouts);
         self.settle_scale();
         trace::mark("page loaded");
         if !code.is_empty() {
@@ -1825,7 +1816,7 @@ impl Viewer {
         trace::mark("scale guess was wrong");
         self.display = real;
         let (_, css_width) = self.fit();
-        self.engine.rescale(self.scale, css_width, self.max_css());
+        self.engine.lay_out(self.frame(css_width));
         if let Some(l) = &self.loader {
             l.tune(self.scale, (self.cell_w, self.cell_h), self.size, self.shown);
         }
@@ -1873,17 +1864,8 @@ impl Viewer {
         }
     }
 
-    /// Gives the engine the page width, and the page scale when a font zoom changed it.
-    fn size_engine(&self, css_width: f64) {
-        if self.engine.scale.get() == self.scale {
-            self.engine.resize(css_width, self.max_css());
-        } else {
-            self.engine.rescale(self.scale, css_width, self.max_css());
-        }
-    }
-
-    fn max_css(&self) -> f64 {
-        f64::from(config::get().max_width.px(self.cell_w)) / self.scale
+    fn frame(&self, width: f64) -> Frame {
+        Frame { width, max_width: f64::from(config::get().max_width.px(self.cell_w)) / self.scale, scale: self.scale, wrap: self.app.wrap, gutter: self.app.gutter, line_shift: u32::from(self.code) }
     }
 
     /// Takes the terminal's size and returns the TOC width and the page width in CSS pixels.
@@ -1911,7 +1893,7 @@ impl Viewer {
         let anchor = self.anchor();
         let history = self.history_anchors();
         let (toc, css_width) = self.fit();
-        self.size_engine(css_width);
+        self.engine.lay_out(self.frame(css_width));
         self.measure();
         self.stale_hover();
         self.settle_at(anchor, 0);

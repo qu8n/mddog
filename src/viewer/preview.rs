@@ -10,7 +10,7 @@ use std::time::{Duration, Instant, SystemTime};
 use super::Event;
 use super::picker::Area;
 use super::position::{self, Anchor};
-use crate::render::engine::{Block, Engine};
+use crate::render::engine::{Block, Engine, Frame};
 use crate::term::kitty::{self, Medium, Place, Shm};
 use crate::theme::Theme;
 
@@ -203,24 +203,23 @@ fn draw(engine: &mut Option<Engine>, job: &Job) -> Option<Drawn> {
         e.set_still(true);
         e
     });
-    e.set_gutter(crate::config::get().line_numbers);
     e.set_display_p3(job.display_p3);
-    e.set_size(job.scale, css_w, css_max);
+    let frame = Frame { width: css_w, max_width: css_max, scale: job.scale, gutter: crate::config::get().line_numbers, ..e.frame() };
     let src = read_start(&k.path)?;
     let base = crate::render::images::base_dir(&k.path, false);
     let callouts = crate::config::get().callouts;
     let whole = match head(&src, need) {
         Some(cut) => {
-            e.load(&cut, &base, false, job.theme, callouts);
+            e.load(&cut, &base, frame, job.theme, callouts);
             // Tall blocks can push the cut's end above the bottom of the preview.
             let short = e.layout().height < need;
             if short {
-                e.load(&src, &base, false, job.theme, callouts);
+                e.load(&src, &base, frame, job.theme, callouts);
             }
             short
         }
         None => {
-            e.load(&src, &base, false, job.theme, callouts);
+            e.load(&src, &base, frame, job.theme, callouts);
             true
         }
     };
@@ -696,10 +695,10 @@ mod tests {
         let th = crate::theme::builtin("github-light").unwrap();
         let e = Engine::new(400.0, 2.0, true);
         e.set_offline(true);
-        e.load("![badge](https://example.com/never-fetched.svg)\n", Path::new("."), false, th, crate::render::doc::Callouts::Github);
+        e.load("![badge](https://example.com/never-fetched.svg)\n", Path::new("."), e.frame(), th, crate::render::doc::Callouts::Github);
         assert_eq!(e.pending_images(), 0);
         let online = Engine::new(400.0, 2.0, true);
-        online.load("![badge](https://example.invalid/b.svg)\n", Path::new("."), false, th, crate::render::doc::Callouts::Github);
+        online.load("![badge](https://example.invalid/b.svg)\n", Path::new("."), online.frame(), th, crate::render::doc::Callouts::Github);
         assert_eq!(online.pending_images(), 1);
     }
 

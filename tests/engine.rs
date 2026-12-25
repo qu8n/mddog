@@ -1,10 +1,10 @@
 //! Regressions in the engine's answers to the viewer's calls.
 
-use mddog::render::engine::{Engine, Pointer, Press, Select};
+use mddog::render::engine::{Engine, Frame, Pointer, Press, Select};
 
 fn engine(src: &str) -> Engine {
     let e = Engine::new(640.0, 2.0, false);
-    e.load(src, std::path::Path::new("."), false, mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+    e.load(src, std::path::Path::new("."), e.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
     e
 }
 
@@ -27,10 +27,10 @@ fn a_rescale_keeps_a_wide_block_on_the_same_text() {
     let e = engine(&wide);
     e.code_scroll_view(0.0, 400.0, 80.0);
     let saved = e.code_positions();
-    e.rescale(1.0, 640.0, f64::INFINITY);
+    e.lay_out(Frame { width: 640.0, max_width: f64::INFINITY, scale: 1.0, ..e.frame() });
     assert!(at_left(&e), "a font zoom moved the block sideways");
     let small = Engine::new(640.0, 1.0, false);
-    small.load(&wide, std::path::Path::new("."), false, mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+    small.load(&wide, std::path::Path::new("."), small.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
     small.code_restore(&saved);
     assert!(at_left(&small), "a reload at another scale moved the block sideways");
 }
@@ -247,7 +247,7 @@ fn a_heading_takes_its_align_attribute() {
 fn alignment_keeps_heading_spacing() {
     let height = |src: &str| {
         let e = Engine::new(640.0, 2.0, false);
-        e.load(src, std::path::Path::new("."), false, mddog::theme::builtin("obsidian-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+        e.load(src, std::path::Path::new("."), e.frame(), mddog::theme::builtin("obsidian-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
         e.layout().height
     };
     let plain = height("# A\n\n## B\n\n## C\n\ntext\n");
@@ -266,7 +266,7 @@ fn a_table_lays_out_the_same_at_any_scale() {
     let src = "| name | what it does |\n|---|:-:|\n| alpha | a long cell that has to wrap across more than one line in the column |\n| b | ok |\n";
     let at = |scale: f64| {
         let e = Engine::new(640.0, scale, false);
-        e.load(src, std::path::Path::new("."), false, mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+        e.load(src, std::path::Path::new("."), e.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
         (e.layout().height, e.search("column", None)[0][0])
     };
     let one = at(1.0);
@@ -359,7 +359,7 @@ fn a_huge_svg_draws_scaled_down() {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="{h}"><rect width="10" height="{h}"/></svg>"#);
         std::fs::write(dir.join(format!("{name}.svg")), svg).unwrap_or_else(|e| panic!("{e}"));
         let e = Engine::new(640.0, 2.0, false);
-        e.load(&format!("![{name}]({name}.svg)\n"), &dir, false, mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+        e.load(&format!("![{name}]({name}.svg)\n"), &dir, e.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
         let height = e.layout().height;
         assert!(height < 20_000.0, "{name}: page is {height} px tall");
     }
@@ -374,7 +374,7 @@ fn an_svg_whose_rounded_size_is_too_big_still_draws() {
     let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="2399.5" height="13983.5"><rect width="10" height="10"/></svg>"#;
     std::fs::write(dir.join("big.svg"), svg).unwrap_or_else(|e| panic!("{e}"));
     let e = Engine::new(3000.0, 1.0, false);
-    e.load("![big picture](big.svg)\n", &dir, false, mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+    e.load("![big picture](big.svg)\n", &dir, e.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
     let height = e.layout().height;
     assert!(height > 13_000.0, "page is {height} px tall");
     let _ = std::fs::remove_dir_all(&dir);
@@ -386,7 +386,7 @@ fn a_display_p3_page_matches_the_cells_around_it() {
     // Ghostty shows image pixels as Display P3 but cell colors as sRGB, so the page's #0d1117 must go out in P3 to
     // look like the #0d1117 cells beside it.
     let e = Engine::new(640.0, 2.0, false);
-    e.load("x\n", std::path::Path::new("."), false, mddog::theme::builtin("github-dark").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+    e.load("x\n", std::path::Path::new("."), e.frame(), mddog::theme::builtin("github-dark").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
     let corner = |e: &Engine| e.snapshot(0.0, 10.0, 2.0, |n| Some(vec![0; n])).unwrap().rgba[..4].to_vec();
     assert_eq!(corner(&e), [13, 17, 23, 255]);
     e.set_display_p3(true);
@@ -413,7 +413,7 @@ fn search_marks_are_dark_text_on_a_bright_box() {
     // out and reads the same on a light or dark page.
     for theme in ["github-light", "github-dark", "obsidian-light", "obsidian-dark"] {
         let e = Engine::new(640.0, 2.0, false);
-        e.load("ammo [ammo](https://x.y) `ammo`\n", std::path::Path::new("."), false, mddog::theme::builtin(theme).unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+        e.load("ammo [ammo](https://x.y) `ammo`\n", std::path::Path::new("."), e.frame(), mddog::theme::builtin(theme).unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
         let found = e.search("ammo", None);
         e.search_current(1);
         for (i, r) in found.iter().enumerate() {
@@ -427,7 +427,7 @@ fn search_marks_are_dark_text_on_a_bright_box() {
 fn a_wide_window_centers_the_page_at_its_max_width() {
     let src = format!("{}\n\n| head | {} |\n|---|---|\n| cell | {} |\n\n```\n{}\n```\n", "word ".repeat(300), "wide ".repeat(80), "wide ".repeat(80), "x".repeat(600));
     let e = engine(&src);
-    e.resize(2000.0, 800.0);
+    e.lay_out(Frame { width: 2000.0, max_width: 800.0, ..e.frame() });
     let words = e.search("word", None);
     let (left, right) = words.iter().map(|m| m[0]).fold((f64::MAX, 0.0f64), |(l, r), m| (l.min(m[0]), r.max(m[0] + m[2])));
     assert!((left - 624.0).abs() < 1.0, "text starts at {left}");
@@ -440,7 +440,7 @@ fn a_wide_window_centers_the_page_at_its_max_width() {
     let y = code.top + code.height / 2.0;
     assert!(e.code_scroll(300.0, y, 40.0).is_empty(), "the left margin scrolled the code block");
     assert!(!e.code_scroll(1000.0, y, 40.0).is_empty(), "the code block didn't scroll");
-    e.resize(700.0, 800.0);
+    e.lay_out(Frame { width: 700.0, max_width: 800.0, ..e.frame() });
     let left = e.search("word", None).iter().map(|m| m[0][0]).fold(f64::MAX, f64::min);
     assert!((left - 24.0).abs() < 1.0, "a narrow window starts text at {left}");
 }
@@ -449,7 +449,7 @@ fn a_wide_window_centers_the_page_at_its_max_width() {
 fn wide_display_math_scrolls_inside_the_page_column() {
     let src = format!("$$\n{}\n$$\n", "x + ".repeat(200) + "x");
     let e = engine(&src);
-    e.resize(2000.0, 800.0);
+    e.lay_out(Frame { width: 2000.0, max_width: 800.0, ..e.frame() });
     let math = e.layout().blocks[0];
     let y = math.top + math.height / 2.0;
     assert!(e.code_scroll(300.0, y, 40.0).is_empty(), "the left margin scrolled the equation");
@@ -603,7 +603,7 @@ fn a_wrapped_link_in_full_view_is_labeled_on_its_first_line() {
 #[test]
 fn a_folded_callout_opens_on_a_click() {
     let e = Engine::new(640.0, 2.0, false);
-    e.load("> [!faq]- Folded\n> hidden body\n", std::path::Path::new("."), false, mddog::theme::builtin("obsidian-light").unwrap(), mddog::render::doc::Callouts::Obsidian);
+    e.load("> [!faq]- Folded\n> hidden body\n", std::path::Path::new("."), e.frame(), mddog::theme::builtin("obsidian-light").unwrap(), mddog::render::doc::Callouts::Obsidian);
     assert_eq!(e.search("Folded", None).len(), 1, "the title shows");
     assert!(e.search("hidden body", None).is_empty(), "a folded callout hides its body");
     assert!((0..40).step_by(2).any(|y| e.press(40.0, f64::from(y)) == Press::Other), "no title to click");
@@ -768,7 +768,7 @@ fn a_picture_draws_the_dark_source_under_a_dark_theme() {
     let md = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n<img alt=\"square\" src=\"light.png\">\n</picture>\n";
     for (theme, want) in [("github-light", 0.0), ("github-dark", 255.0)] {
         let e = Engine::new(640.0, 2.0, false);
-        e.load(md, &dir, false, mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
+        e.load(md, &dir, e.frame(), mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
         let b = e.layout().blocks[0];
         let (lo, hi) = lum_range(&e, [28.0, b.top + 2.0, 16.0, 10.0]);
         assert!((lo - want).abs() < 2.0 && (hi - want).abs() < 2.0, "{theme}: {lo:.0}..{hi:.0}");
@@ -791,7 +791,7 @@ fn a_theme_change_picks_the_picture_again() {
     let md = "<picture>\n<source media=\"(prefers-color-scheme: dark)\" srcset=\"dark.png\">\n<img alt=\"square\" src=\"light.png\">\n</picture>\n";
     let e = Engine::new(640.0, 2.0, false);
     for (theme, want) in [("github-light", 0.0), ("github-dark", 255.0), ("github-light", 0.0)] {
-        e.load(md, &dir, false, mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
+        e.load(md, &dir, e.frame(), mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
         let b = e.layout().blocks[0];
         let (lo, hi) = lum_range(&e, [28.0, b.top + 2.0, 16.0, 10.0]);
         assert!((lo - want).abs() < 2.0 && (hi - want).abs() < 2.0, "{theme}: {lo:.0}..{hi:.0}");
@@ -809,7 +809,7 @@ fn an_svg_draws_its_dark_styles_under_a_dark_theme() {
     std::fs::write(dir.join("logo.svg"), svg).unwrap();
     let e = Engine::new(640.0, 2.0, false);
     for (theme, want) in [("github-light", 0.0), ("github-dark", 255.0), ("github-light", 0.0)] {
-        e.load("![logo](logo.svg)\n", &dir, false, mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
+        e.load("![logo](logo.svg)\n", &dir, e.frame(), mddog::theme::builtin(theme).unwrap(), mddog::render::doc::Callouts::Github);
         let b = e.layout().blocks[0];
         let (lo, hi) = lum_range(&e, [28.0, b.top + 2.0, 16.0, 10.0]);
         assert!((lo - want).abs() < 2.0 && (hi - want).abs() < 2.0, "{theme}: {lo:.0}..{hi:.0}");
@@ -837,7 +837,7 @@ const ISSUE: &str =
 
 fn gutter(src: &str) -> Engine {
     let e = engine(src);
-    e.set_gutter(true);
+    e.lay_out(Frame { gutter: true, ..e.frame() });
     e
 }
 
@@ -910,8 +910,8 @@ fn a_lone_cr_in_the_source_ends_a_line() {
 fn nested_titles_and_summaries_get_their_lines() {
     let src = "> [!info] Outer\n> body\n>\n> > [!warning] Nested title\n> > nested body\n\n- item\n\n  <details open><summary>More</summary>\n\n  inside\n\n  </details>\n";
     let e = Engine::new(640.0, 2.0, false);
-    e.set_gutter(true);
-    e.load(src, std::path::Path::new("."), false, mddog::theme::builtin("obsidian-light").unwrap(), mddog::render::doc::Callouts::Obsidian);
+    e.lay_out(Frame { gutter: true, ..e.frame() });
+    e.load(src, std::path::Path::new("."), e.frame(), mddog::theme::builtin("obsidian-light").unwrap(), mddog::render::doc::Callouts::Obsidian);
     assert_eq!(numbers(&e), [1, 2, 4, 5, 7, 9, 11]);
 }
 
@@ -919,8 +919,8 @@ fn nested_titles_and_summaries_get_their_lines() {
 fn a_row_that_wraps_on_screen_gets_no_number() {
     let src = format!("{}\n\nshort\n\n```\n{}\nend\n```\n", "word ".repeat(200), "x".repeat(400));
     let e = gutter(&src);
-    e.resize(300.0, 300.0);
-    e.set_wrap(true);
+    e.lay_out(Frame { width: 300.0, max_width: 300.0, ..e.frame() });
+    e.lay_out(Frame { wrap: true, ..e.frame() });
     let l = e.layout();
     assert!(l.blocks[0].height > 200.0 && l.blocks[2].height > 100.0, "the paragraph and the code line wrap");
     assert_eq!(numbers(&e), [1, 3, 6, 7]);
@@ -943,13 +943,13 @@ fn numbers_are_never_searched_or_selected() {
 #[test]
 fn the_gutter_does_not_reflow_a_page_with_room() {
     let e = engine(ISSUE);
-    e.resize(1200.0, 600.0);
+    e.lay_out(Frame { width: 1200.0, max_width: 600.0, ..e.frame() });
     let off = (e.layout().blocks, word(&e, "Homebrew"), e.layout().height);
-    e.set_gutter(true);
+    e.lay_out(Frame { gutter: true, ..e.frame() });
     assert_eq!((e.layout().blocks, word(&e, "Homebrew"), e.layout().height), off);
     let shot = |e: &Engine| e.snapshot(0.0, 300.0, 1.0, |n| Some(vec![0; n])).unwrap().rgba;
     let on = shot(&e);
-    e.set_gutter(false);
+    e.lay_out(Frame { gutter: false, ..e.frame() });
     assert_ne!(shot(&e), on, "the numbers are drawn");
 }
 
@@ -957,10 +957,10 @@ fn the_gutter_does_not_reflow_a_page_with_room() {
 fn the_gutter_narrows_a_page_without_room() {
     let e = engine(ISSUE);
     let off = word(&e, "Run");
-    e.set_gutter(true);
+    e.lay_out(Frame { gutter: true, ..e.frame() });
     let on = word(&e, "Run");
     assert!(on[0] > off[0] + 4.0 && on[0] < off[0] + 30.0, "the text moved from {} to {}", off[0], on[0]);
-    e.set_gutter(false);
+    e.lay_out(Frame { gutter: false, ..e.frame() });
     assert_eq!(word(&e, "Run"), off);
 }
 
@@ -1000,7 +1000,7 @@ fn a_code_line_y_is_the_top_of_that_line() {
         e.load(
             &format!("# Title\n\n```\n{lines}```\n\n{wide}"),
             std::path::Path::new("."),
-            wrap,
+            Frame { wrap, ..e.frame() },
             mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()),
             mddog::render::doc::Callouts::Github,
         );
@@ -1019,9 +1019,9 @@ fn a_code_line_y_is_the_top_of_that_line() {
 #[test]
 fn a_line_shift_numbers_the_gutter_from_the_line_after_it() {
     let e = Engine::new(640.0, 2.0, false);
-    e.set_line_shift(1);
-    e.load("```ts\nlet a = 1\nlet b = 2\n```\n", std::path::Path::new("."), false, mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
-    e.set_gutter(true);
+    e.lay_out(Frame { line_shift: 1, ..e.frame() });
+    e.load("```ts\nlet a = 1\nlet b = 2\n```\n", std::path::Path::new("."), e.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+    e.lay_out(Frame { gutter: true, ..e.frame() });
     assert_eq!(e.layout().numbers.iter().map(|n| n.0).collect::<Vec<_>>(), [1, 2]);
 }
 
@@ -1359,14 +1359,14 @@ fn a_table_in_a_right_to_left_block_starts_on_the_right() {
         (shot.width, e.code_scroll_view(0.0, 400.0, 1.0).is_empty())
     };
     assert!(at_right(&e).1 && shown(&e), "a wide table starts at its right end");
-    e.resize(500.0, f64::INFINITY);
+    e.lay_out(Frame { width: 500.0, max_width: f64::INFINITY, ..e.frame() });
     assert!(at_right(&e).1, "a narrower page moved it");
-    e.rescale(1.0, 640.0, f64::INFINITY);
+    e.lay_out(Frame { width: 640.0, max_width: f64::INFINITY, scale: 1.0, ..e.frame() });
     assert!(at_right(&e).1, "a zoom moved it");
     e.code_scroll_view(0.0, 400.0, -80.0);
     let saved = e.code_positions();
     assert_eq!(saved, [-80.0]);
-    e.resize(560.0, f64::INFINITY);
+    e.lay_out(Frame { width: 560.0, max_width: f64::INFINITY, ..e.frame() });
     assert_eq!(e.code_positions(), saved);
 }
 
@@ -1538,9 +1538,9 @@ fn engines_with_different_themes_share_a_thread() {
     let light = engine(md);
     let first = pixels(&light);
     let dark = Engine::new(640.0, 2.0, false);
-    dark.load(md, std::path::Path::new("."), false, mddog::theme::builtin("github-dark").unwrap(), mddog::render::doc::Callouts::Github);
-    light.resize(500.0, f64::INFINITY);
-    light.resize(640.0, f64::INFINITY);
+    dark.load(md, std::path::Path::new("."), dark.frame(), mddog::theme::builtin("github-dark").unwrap(), mddog::render::doc::Callouts::Github);
+    light.lay_out(Frame { width: 500.0, max_width: f64::INFINITY, ..light.frame() });
+    light.lay_out(Frame { width: 640.0, max_width: f64::INFINITY, ..light.frame() });
     assert!(pixels(&light) == first, "the light page drew the dark page's diagram");
 }
 
@@ -1587,7 +1587,7 @@ fn a_page_drawn_in_strips_is_the_page_drawn_whole() {
     for (n, (src, scale)) in at_2x.chain([(&docs[1], 1.0), (&docs[3], 1.0)]).enumerate() {
         let e = Engine::new(640.0, scale, false);
         e.set_offline(true);
-        e.load(src, std::path::Path::new("fixtures"), false, mddog::theme::builtin("github-light").unwrap(), mddog::render::doc::Callouts::Github);
+        e.load(src, std::path::Path::new("fixtures"), e.frame(), mddog::theme::builtin("github-light").unwrap(), mddog::render::doc::Callouts::Github);
         let draw = |y: usize, h: usize| e.snapshot(y as f64 / scale, h as f64 / scale, scale, |n| Some(vec![0; n])).unwrap();
         let whole = draw(0, (e.layout().height * scale).ceil() as usize);
         let row = whole.width * 4;
@@ -1597,4 +1597,15 @@ fn a_page_drawn_in_strips_is_the_page_drawn_whole() {
             assert_eq!(off.map(|i| y + i / row), None, "document {n}: the first row that differs");
         }
     }
+}
+
+#[test]
+fn laying_out_the_same_frame_keeps_the_selection() {
+    let e = engine("alpha beta\n");
+    let r = word(&e, "alpha");
+    e.select(Select::Word(r[0] + 1.0, r[1] + 1.0));
+    e.lay_out(e.frame());
+    assert!(e.has_selection(), "an unchanged frame laid the page out again");
+    e.lay_out(Frame { gutter: true, ..e.frame() });
+    assert_eq!(numbers(&e), [1]);
 }

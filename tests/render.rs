@@ -145,7 +145,6 @@ fn render_needs_its_size_and_a_file() {
         assert_eq!(r.status.code(), Some(2));
         String::from_utf8(r.stderr).unwrap()
     };
-    assert!(err(&["--render", o, "--cols", "40"]).contains("--render needs --cols and --rows"));
     assert!(err(&["--cols", "40", "--rows", "10"]).contains("need --render"));
     assert!(err(&["--render", o, "--cols", "0", "--rows", "10"]).contains("--cols needs a number from 1 to 1000"));
     assert!(err(&["--render", o, "--cols", "40", "--rows", "10", "--theme", "blue"]).contains("--theme needs dark or light"));
@@ -193,5 +192,35 @@ fn render_guards_its_source_its_size_and_the_output_s_mode() {
         assert_eq!(r.status.code(), Some(1), "{}", input.display());
         assert!(String::from_utf8_lossy(&r.stderr).contains("isn't a regular file"));
     }
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn render_without_rows_draws_what_a_headless_tile_shows() {
+    use std::io::{BufRead, Write};
+    let d = dir("same");
+    let file = d.join("doc.md");
+    std::fs::write(&file, "# T\n\n```mermaid\ngraph LR\n  A --> B\n```\n\n```\ncode\n```\n").unwrap();
+    let out = d.join("out.png");
+    bound(&mdd(&["--render", out.to_str().unwrap(), "--cols", "40"], &file));
+    let mut child = Command::new(env!("CARGO_BIN_EXE_mdd"))
+        .env("MDDOG_CACHE_DIR", std::env::temp_dir().join("mddog-test-cache"))
+        .env("MDDOG_DISPLAY_SCALE", "1")
+        .env("XDG_CONFIG_HOME", &d)
+        .args(["--headless", "40"])
+        .arg(&file)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.as_mut().unwrap().write_all(b"{\"want\":[0]}\n").unwrap();
+    let lines = std::io::BufReader::new(child.stdout.take().unwrap()).lines().map_while(Result::ok);
+    // The first line can come before the request is read, and then has no tile.
+    let line = lines.take(2).find(|l| l.contains("\"file\"")).unwrap();
+    let tile = png(Path::new(serde_json::from_str::<serde_json::Value>(&line).unwrap()["tiles"][0]["file"].as_str().unwrap()));
+    // SAFETY: kill takes plain integers and touches no memory.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    child.wait().unwrap();
+    assert!(png(&out) == tile, "the two modes drew the page differently");
     let _ = std::fs::remove_dir_all(&d);
 }

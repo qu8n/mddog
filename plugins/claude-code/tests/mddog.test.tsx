@@ -1,6 +1,6 @@
 import { expect, mock, test } from 'claude-code/testing'
-import type { On } from 'claude-code'
-import { PROTOCOL, type Out, type Tile } from '../hooks/headless'
+import type { Child, ChildPiece, On } from 'claude-code'
+import { PROTOCOL, tooOld, type Ask, type Out, type Picture } from '../hooks/headless'
 import { register } from '../hooks/register'
 import { png, webp } from './headless.fixture'
 
@@ -19,25 +19,85 @@ const PANE = {
   },
 } as const
 
-const line = ({ keep = 1000, tiles }: { keep?: number; tiles: Tile[] }) => `${JSON.stringify({ protocol: PROTOCOL, keep, tiles } satisfies Out)}\n`
+type Tile = Picture & { rows: number; small?: Picture }
+type Page = { tiles: Tile[]; keep?: number }
+
+const line = ({ keep = 1000, tiles }: Page, drawn: number[], page = 1) =>
+  `${JSON.stringify({
+    protocol: PROTOCOL,
+    keep,
+    page,
+    rows: tiles.reduce((n, t) => n + t.rows, 0),
+    tileRows: tiles[0]?.rows ?? 1,
+    width: tiles[0]?.width ?? 640,
+    rowHeight: (tiles[0]?.height ?? 0) / (tiles[0]?.rows ?? 1) || 32,
+    tiles: drawn.flatMap(tile => {
+      const { rows: _, ...t } = tiles[tile] ?? { file: '', rows: 0 }
+      return t.file ? [{ tile, ...t }] : []
+    }),
+  } satisfies Out)}\n`
+
+// mdd as the plugin meets it: `answer` gives what each child prints at the start (no request) and for each request.
+function child(on: On, answer: (want: number[] | undefined, argv: string[]) => string | undefined, onOpen = () => {}) {
+  const log = { argv: [] as string[][], asked: [] as number[][], print: (_text: string) => {}, exit: () => {} }
+  type Pipe = { argv: string[]; token?: Child; pieces: ChildPiece[]; wake?: () => void }
+  const pipes: Pipe[] = []
+  // The runtime makes the token after the open is answered, so a child gets its own at the first use.
+  const pipe = (e: { token: Child; subject: { argv: readonly string[] } }) => {
+    const p = pipes.find(p => p.token === e.token) ?? pipes.find(p => !p.token && p.argv.join() === e.subject.argv.join())
+    if (!p) throw new Error('no such child')
+    p.token = e.token
+    return p
+  }
+  const say = (p: Pipe, piece: ChildPiece) => {
+    p.pieces.push(piece)
+    p.wake?.()
+  }
+  on('process.open', (_, e) => {
+    const p: Pipe = { argv: [...e.argv], pieces: [] }
+    log.argv.push(p.argv)
+    onOpen()
+    pipes.push(p)
+    log.print = text => say(p, { stream: 'stdout', text })
+    log.exit = () => say(p, { exit: { code: 0, signal: null } })
+    const text = answer(undefined, p.argv)
+    if (text) log.print(text)
+    return { value: {} }
+  })
+  on('process.send', (_, e) => {
+    const p = pipe(e)
+    const { want } = JSON.parse(e.text) as Ask
+    log.asked.push(want)
+    const text = answer(want, p.argv)
+    if (text) say(p, { stream: 'stdout', text })
+    return { value: undefined }
+  })
+  on('process.read', async (_, e) => {
+    const p = pipe(e)
+    if (p.pieces.length === 0) await new Promise<void>(wake => (p.wake = wake))
+    return { value: p.pieces.shift() ?? { exit: { code: 0, signal: null } } }
+  })
+  on('process.close', (_, e) => {
+    pipe(e).wake?.()
+    return { value: undefined }
+  })
+  return log
+}
+
+const mdd = (on: On, page: Page, onOpen?: () => void) => child(on, want => line(page, want ?? []), onOpen)
 
 const mddog = (args: string) =>
   ({ command: 'mddog', args, origin: { kind: 'composer' }, presentation: { isFullscreen: true, columns: 160 } }) as const
 
 test('/mddog shows the tiles mddog prints and tells the model the file', async ($, on) => {
-  const spawned: string[][] = []
+  const clock = mock.clock(on)
   on('command.register', () => ({ value: { command: 'mddog' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.cwd', () => ({ value: '/work' }))
   on('fs.exists', (_, e) => ({ value: e.path.endsWith('doc.md') }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.spawn', async function* (_, e) {
-    spawned.push([...e.argv])
-    const text = line({ tiles: [{ file: '/tmp/t/1-0.png', rows: 100 }, { file: '/tmp/t/1-1.png', rows: 7 }] })
-    yield { stream: 'stdout', text: text.slice(0, 40) }
-    yield { stream: 'stdout', text: text.slice(40) }
-    return { value: { code: 0, signal: null } }
-  })
+  const page = { tiles: [{ file: '/tmp/t/1-0.png', rows: 100 }, { file: '/tmp/t/1-1.png', rows: 7 }] }
+  const run = child(on, want => (want ? line(page, want) : line(page, []).slice(0, 40)))
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   expect((await $.command.run(mddog('typo.md'))).text).toContain('does not exist')
@@ -46,7 +106,13 @@ test('/mddog shows the tiles mddog prints and tells the model the file', async (
   expect((await $.command.run(mddog('@doc.md'))).text).toBe('Opened doc.md in the mddog pane.')
 
   const ui = await $.ui.mount(PANE)
-  expect(spawned[0]?.slice(-2)).toEqual(['40', 'doc.md'])
+  expect(await ui.find({ type: 'Text', text: /Rendering/ })).toBeTruthy()
+  run.print(line(page, []).slice(40))
+  await clock.settle()
+  expect(run.argv[0]?.slice(-2)).toEqual(['40', 'doc.md'])
+  expect(run.asked).toEqual([[0, 1]])
+  run.exit()
+  await clock.settle()
   const tile = await ui.find({ type: 'Image', key: 'tile-1' })
   expect(tile?.props.rows).toBe(7)
   expect(await ui.find({ type: 'Text', text: /To scroll|PgUp PgDn/ })).toBeFalsy()
@@ -71,17 +137,12 @@ test('a refused open tool leaves /mddog registered and the session start passed 
 })
 
 test('the model opens a file in the pane with the open tool', async ($, on) => {
-  const spawned: string[][] = []
   on('command.register', () => ({ value: { command: 'mddog' } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__mddog__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.exists', (_, e) => ({ value: e.path.endsWith('notes/plan.md') }))
-  on('process.spawn', async function* (_, e) {
-    spawned.push([...e.argv])
-    yield { stream: 'stdout', text: line({ tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] }) }
-    return { value: { code: 0, signal: null } }
-  })
+  const { argv: spawned } = mdd(on, { tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   const missing = await $.tool.call({ tool: 'mcp__mddog__open', path: ' ' })
@@ -105,21 +166,18 @@ test('only the tiles nearest the view are mounted, so the images stay under the 
   on('fs.exists', () => ({ value: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   const tiles = Array.from({ length: 10 }, (_, i) => ({ file: `/tmp/t/1-${i}.png`, rows: 50 }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: line({ keep: 3, tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  mdd(on, { keep: 2, tiles })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   await $.command.run(mddog('doc.md'))
   const top = await $.ui.mount(PANE)
-  for (const i of [0, 1, 2]) expect(await top.find({ type: 'Image', key: `tile-${i}` })).toBeTruthy()
-  expect(await top.find({ type: 'Image', key: 'tile-3' })).toBeFalsy()
+  for (const i of [0, 1]) expect(await top.find({ type: 'Image', key: `tile-${i}` })).toBeTruthy()
+  expect(await top.find({ type: 'Image', key: 'tile-2' })).toBeFalsy()
   await top.unmount()
 
   const middle = await $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset: 260, bodyRows: 20 } } })
-  for (const i of [4, 5, 6]) expect(await middle.find({ type: 'Image', key: `tile-${i}` })).toBeTruthy()
-  for (const i of [0, 3, 7]) expect(await middle.find({ type: 'Image', key: `tile-${i}` })).toBeFalsy()
+  for (const i of [4, 5]) expect(await middle.find({ type: 'Image', key: `tile-${i}` })).toBeTruthy()
+  for (const i of [0, 1, 6]) expect(await middle.find({ type: 'Image', key: `tile-${i}` })).toBeFalsy()
   await middle.unmount()
 })
 
@@ -130,10 +188,8 @@ test('a child that a newer render aborts starts again', async ($, on) => {
   on('session.cwd', () => ({ value: '/work' }))
   on('fs.exists', () => ({ value: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.spawn', async function* () {
+  mdd(on, { tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] }, () => {
     if (++spawns === 1) throw new Error('aborted')
-    yield { stream: 'stdout', text: line({ tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] }) }
-    return { value: { code: 0, signal: null } }
   })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
@@ -154,11 +210,9 @@ test('a child that keeps failing to start ends in an error until the next /mddog
   on('fs.exists', () => ({ value: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   let failing = true
-  on('process.spawn', async function* () {
+  mdd(on, { tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] }, () => {
     spawns++
     if (failing || spawns === 5) throw new Error('aborted')
-    yield { stream: 'stdout', text: line({ tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] }) }
-    return { value: { code: 0, signal: null } }
   })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
@@ -177,17 +231,12 @@ test('a child that keeps failing to start ends in an error until the next /mddog
 })
 
 test('the open tool says so when the pane waits undrawn on a narrow terminal', async ($, on) => {
-  let spawns = 0
   on('command.register', () => ({ value: { command: 'mddog' } }))
   on('tool.register', (_, e) => ({ value: { tool: `mcp__mddog__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: false, reason: 'unasked panes need 144 columns, the terminal has 100' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.exists', () => ({ value: true }))
-  on('process.spawn', async function* () {
-    spawns++
-    yield { stream: 'stdout', text: line({ tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] }) }
-    return { value: { code: 0, signal: null } }
-  })
+  const { argv } = mdd(on, { tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   const ran = String((await $.tool.call({ tool: 'mcp__mddog__open', path: 'doc.md' })).result)
@@ -196,17 +245,16 @@ test('the open tool says so when the pane waits undrawn on a narrow terminal', a
   expect(ran).toContain('Zoom out until the pane appears')
   expect(ran).toContain('/mddog doc.md')
   expect(ran).not.toContain('Showing')
-  expect(spawns).toBe(0)
+  expect(argv.length).toBe(0)
 
   // A wider terminal seats the waiting pane later, and its first render starts mdd.
   const ui = await $.ui.mount(PANE)
   expect((await ui.find({ type: 'Image', key: 'tile-0' }))?.props.rows).toBe(12)
-  expect(spawns).toBe(1)
+  expect(argv.length).toBe(1)
   await ui.unmount()
 })
 
 test('the desktop pane draws WebP tiles as Svgs of a set CSS size, a window of them under the drawing limit', async ($, on) => {
-  const spawned: string[][] = []
   on('command.register', () => ({ value: { command: 'mddog' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.cwd', () => ({ value: '/work' }))
@@ -215,11 +263,7 @@ test('the desktop pane draws WebP tiles as Svgs of a set CSS size, a window of t
   // 15 tiles of 87 columns at 2x, 1392x640 px, each 45,000 base64 characters: about what mdd --webp writes for fixtures/gfm.md.
   on('fs.read', () => ({ value: { base64: 'A'.repeat(45_000) } }))
   const tiles = Array.from({ length: 15 }, (_, i) => ({ file: `/tmp/t/1-${i}.webp`, rows: 20, width: 1392, height: 640, bytes: 33_750 }))
-  on('process.spawn', async function* (_, e) {
-    spawned.push([...e.argv])
-    yield { stream: 'stdout', text: line({ tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  const { argv: spawned } = mdd(on, { tiles })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(mddog('doc.md'))
@@ -265,10 +309,7 @@ test('the desktop pane keeps a long page under the drawing limit, gaps included'
   })
   // 3,000 tiles: about 470 gap Svgs of 4096 px, past the room the tiles leave.
   const tiles = Array.from({ length: 3000 }, (_, i) => ({ file: `/tmp/t/1-${i}.webp`, rows: 20, width: 1600, height: 640, bytes: 33_750 }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: line({ tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  mdd(on, { tiles })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(mddog('doc.md'))
@@ -290,10 +331,7 @@ test('the desktop pane draws the tiles in view first, and leaves a tile too big 
   on('fs.read', (_, e) => ({ value: { base64: 'A'.repeat(e.path.endsWith('-3.webp') ? 133_336 : 90_000) } }))
   // Each tile about 14.3 rows (640 px of 1600 at 87 columns), so a view of 40 rows from the top shows tiles 0 to 2. Tile 3 is past 131,072 characters.
   const tiles = Array.from({ length: 6 }, (_, i) => ({ file: `/tmp/t/1-${i}.webp`, rows: 20, width: 1600, height: 640, bytes: i === 3 ? 100_002 : 67_500 }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: line({ tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  mdd(on, { tiles })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(mddog('doc.md'))
@@ -312,19 +350,16 @@ test('the desktop pane draws the tiles in view first, and leaves a tile too big 
 })
 
 test('the terminal and the desktop draw the pane at once, each from its own mdd', async ($, on) => {
-  const spawned: string[][] = []
   on('command.register', () => ({ value: { command: 'mddog' } }))
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.cwd', () => ({ value: '/work' }))
   on('fs.exists', () => ({ value: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.read', () => ({ value: { base64: 'AAAA' } }))
-  on('process.spawn', async function* (_, e) {
-    spawned.push([...e.argv])
-    const webp = e.argv.join(' ').includes('--webp')
+  const { argv: spawned } = child(on, (want, argv) => {
+    const webp = argv.join(' ').includes('--webp')
     const tile = webp ? { file: '/tmp/t/1-0.webp', rows: 20, width: 1392, height: 640, bytes: 3 } : { file: '/tmp/t/1-0.png', rows: 20 }
-    yield { stream: 'stdout', text: line({ tiles: [tile] }) }
-    return { value: { code: 0, signal: null } }
+    return line({ tiles: [tile] }, want ?? [])
   })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
@@ -352,10 +387,7 @@ test('the desktop pane covers the view and a tile each side with small copies, t
     file: `/tmp/t/1-${i}.webp`, rows: 10, width: 1392, height: 320, bytes: 60_000,
     small: { file: `/tmp/t/1-${i}s.webp`, width: 696, height: 160, bytes: 10_002 },
   }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: line({ tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  mdd(on, { tiles })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(mddog('doc.md'))
@@ -383,10 +415,7 @@ test('a scroll on the desktop measures the row, so a deep offset draws the tiles
   on('ui.scroll', () => ({}))
   // 10 tiles of 160 CSS px, 1,600 in all, at 100,000 characters: two fit a drawing.
   const tiles = Array.from({ length: 10 }, (_, i) => ({ file: `/tmp/t/1-${i}.webp`, rows: 10, width: 1392, height: 320, bytes: 75_000 }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: line({ tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  mdd(on, { tiles })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(mddog('doc.md'))
@@ -417,10 +446,7 @@ test('once scrolling stops, the margins give way so the view goes sharp', async 
     file: `/tmp/t/1-${i}.webp`, rows: 10, width: 1392, height: 320, bytes: 86_000,
     small: { file: `/tmp/t/1-${i}s.webp`, width: 696, height: 160, bytes: 20_000 },
   }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: line({ tiles }) }
-    return { value: { code: 0, signal: null } }
-  })
+  mdd(on, { tiles })
 
   await $.session.start({ cwd: '/work', surface: 'desktop', isInteractive: true })
   await $.command.run(mddog('doc.md'))
@@ -447,15 +473,12 @@ test('the desktop and the terminal draw the line mdd really prints', async ($, o
   on('fs.exists', () => ({ value: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.read', () => ({ value: { base64: 'AAAA' } }))
-  on('process.spawn', async function* (_, e) {
-    yield { stream: 'stdout', text: `${JSON.stringify(e.argv.join(' ').includes('--webp') ? webp : png)}\n` }
-    return { value: { code: 0, signal: null } }
-  })
+  child(on, (want, argv) => `${JSON.stringify({ ...(argv.join(' ').includes('--webp') ? webp : png), ...(want ? {} : { tiles: [] }) })}\n`)
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   await $.command.run(mddog('doc.md'))
   const term = await $.ui.mount(PANE)
-  expect((await term.find({ type: 'Image', key: 'tile-0' }))?.props.rows).toBe(png.tiles[0]?.rows)
+  expect((await term.find({ type: 'Image', key: 'tile-0' }))?.props.rows).toBe(png.rows)
   expect(await term.find({ type: 'Text', text: /older|couldn't/ })).toBeFalsy()
   await term.unmount()
   const desk = await $.ui.mount({ ...PANE, surface: 'desktop', props: { ...PANE.props, bodyColumns: 80 } })
@@ -471,10 +494,7 @@ test('an mdd with another protocol says which side to update instead of drawing'
   on('session.cwd', () => ({ value: '/work' }))
   on('fs.exists', () => ({ value: true }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
-  on('process.spawn', async function* () {
-    yield { stream: 'stdout', text: `${JSON.stringify({ ...png, protocol })}\n` }
-    return { value: { code: 0, signal: null } }
-  })
+  child(on, () => `${JSON.stringify({ ...png, protocol })}\n`)
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
   for (const [sent, says] of [[undefined, /mdd is older.*install\.sh/], [PROTOCOL + 1, /plugin is older.*claude plugin update mddog@mddog/]] as const) {
@@ -485,4 +505,40 @@ test('an mdd with another protocol says which side to update instead of drawing'
     expect(await ui.find({ type: 'Image', key: 'tile-0' })).toBeFalsy()
     await ui.unmount()
   }
+})
+
+test('a scroll asks for the tiles now in view, and a changed page swaps in without a blank', async ($, on) => {
+  const clock = mock.clock(on)
+  on('command.register', () => ({ value: { command: 'mddog' } }))
+  on('ui.open', () => ({ value: { isPlaced: true } }))
+  on('session.cwd', () => ({ value: '/work' }))
+  on('fs.exists', () => ({ value: true }))
+  on('session.start', (_, e) => ({ cwd: e.cwd }))
+  const tiles = (page: number) => Array.from({ length: 30 }, (_, i) => ({ file: `/tmp/t/${page}-${i}.png`, rows: 50 }))
+  const run = mdd(on, { keep: 15, tiles: tiles(1) })
+
+  await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
+  await $.command.run(mddog('doc.md'))
+  const top = await $.ui.mount(PANE)
+  await clock.settle()
+  expect(run.asked).toEqual([[0, 1]])
+  expect((await top.findAll({ type: 'Image' })).length).toBe(2)
+
+  run.print(line({ keep: 15, tiles: tiles(2) }, [0, 1], 2))
+  await clock.settle()
+  expect((await top.findAll({ type: 'Image' })).map(i => (i.props.source as { file: string }).file)).toEqual(['/tmp/t/2-0.png', '/tmp/t/2-1.png'])
+  // mdd remembers the last request, so the new page needs no other.
+  expect(run.asked.length).toBe(1)
+  await top.unmount()
+
+  const deep = await $.ui.mount({ ...PANE, props: { ...PANE.props, scroll: { offset: 1010, bodyRows: 20 } } })
+  await clock.settle()
+  expect(run.asked.at(-1)).toEqual([20, 19, 21])
+  expect(await deep.find({ type: 'Image', key: 'tile-20' })).toBeTruthy()
+  await deep.unmount()
+})
+
+test('a Claude Code without $.process.open says to update it', () => {
+  expect(tooOld(new TypeError("$.process.open is not a function. (In '$.process.open({')"))).toContain('claude update')
+  expect(tooOld(new Error('aborted'))).toBe(undefined)
 })
