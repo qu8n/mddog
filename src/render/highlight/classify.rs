@@ -48,7 +48,8 @@ fn ts_config(name: &str) -> Option<HighlightConfiguration> {
             tree_sitter_javascript::LOCALS_QUERY,
         ),
         "ts" | "typescript" | "mts" | "cts" => (
-            tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into(),
+            // The TSX parser reads all of it but a `<T>x` cast, and a second parser is 1.4 MB.
+            tree_sitter_typescript::LANGUAGE_TSX.into(),
             format!("{}\n{}", tree_sitter_typescript::HIGHLIGHTS_QUERY, tree_sitter_javascript::HIGHLIGHT_QUERY),
             "",
             tree_sitter_typescript::LOCALS_QUERY,

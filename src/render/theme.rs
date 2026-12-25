@@ -280,18 +280,13 @@ impl Theme {
 impl Theme {
     pub fn tok_color(&self, t: TokenKind) -> Rgb {
         let pl = &self.pl;
-        let obs = self.look == Look::Obsidian;
         match t {
-            TokenKind::Plain => self.text,
-            // Obsidian's theme colored GitHub's classes its own way: plain names, types and operators in the
-            // text color, variables and tags in their own colors, escapes as the string around them.
-            TokenKind::Ident | TokenKind::Import if obs => self.text,
-            TokenKind::Var if obs => pl.variable,
-            TokenKind::Tag if obs => pl.tag,
-            TokenKind::Escape if obs => pl.string,
-            TokenKind::Keyword | TokenKind::Tag => pl.keyword,
-            TokenKind::Str | TokenKind::Ident => pl.string,
-            TokenKind::Escape | TokenKind::Var | TokenKind::Import | TokenKind::Number | TokenKind::Meta => pl.constant,
+            TokenKind::Plain | TokenKind::Ident | TokenKind::Import => self.text,
+            TokenKind::Keyword => pl.keyword,
+            TokenKind::Tag => pl.tag,
+            TokenKind::Var => pl.variable,
+            TokenKind::Str | TokenKind::Escape => pl.string,
+            TokenKind::Number | TokenKind::Meta => pl.constant,
             TokenKind::Comment => pl.comment,
             TokenKind::Func => pl.entity,
             TokenKind::Added => pl.inserted,

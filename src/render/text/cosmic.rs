@@ -155,7 +155,8 @@ fn nearest_weight(name: &str, w: Weight, style: Style) -> Weight {
     db.query(&q).and_then(|id| db.face(id)).map_or(w, |f| if f.weight == w || covers(db, f.id, w.0) { w } else { f.weight })
 }
 
-const LIFT: f32 = 65536.0;
+// Midway between two powers of two, so f32 rounds a baseline just above a tile like one just below its top.
+const LIFT: f32 = 98304.0;
 
 struct Line {
     glyphs: Vec<LayoutGlyph>,

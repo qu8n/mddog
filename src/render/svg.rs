@@ -212,10 +212,16 @@ pub fn svg_families(fonts: &[String]) -> String {
 const MOST_FONTS: usize = 32;
 
 pub fn svg_tree(data: &[u8]) -> Option<usvg::Tree> {
+    svg_tree_with(data, |_| true)
+}
+
+/// `keep` says which pictures inside the SVG to decode, from their bytes.
+pub fn svg_tree_with(data: &[u8], keep: fn(&[u8]) -> bool) -> Option<usvg::Tree> {
     let family = if cfg!(target_os = "macos") { "Helvetica" } else { system_font() };
     let options = |fontdb, alone| {
         // An image inside an SVG draws only from a data URL.
-        let images = usvg::ImageHrefResolver { resolve_data: usvg::ImageHrefResolver::default_data_resolver(), resolve_string: Box::new(|_, _| None) };
+        let resolve = usvg::ImageHrefResolver::default_data_resolver();
+        let images = usvg::ImageHrefResolver { resolve_data: Box::new(move |mime, data, o| if keep(&data) { resolve(mime, data, o) } else { None }), resolve_string: Box::new(|_, _| None) };
         usvg::Options { fontdb, font_family: family.into(), image_href_resolver: images, font_resolver: resolver(alone), ..usvg::Options::default() }
     };
     let db = fontdb();
@@ -710,14 +716,14 @@ mod tests {
 
     #[test]
     fn an_svg_image_draws_only_from_a_data_url() {
-        let red = crate::term::kitty::png(4, 4, &[255, 0, 0, 255].repeat(16)).unwrap();
         let path = std::env::temp_dir().join(format!("mddog-svg-image-{}.png", std::process::id()));
-        std::fs::write(&path, &red).unwrap();
+        image::RgbaImage::from_pixel(4, 4, image::Rgba([255, 0, 0, 255])).save(&path).unwrap();
         let file = image_svg(&path.display().to_string());
         let url = image_svg(&format!("file://{}", path.display()));
         let _ = std::fs::remove_file(&path);
         assert!(file.iter().chain(&url).all(|&b| b == 0), "a file path or file URL drew");
-        let data = image_svg(&format!("data:image/png;base64,{}", crate::term::kitty::base64(&red)));
+        // The same picture.
+        let data = image_svg("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAQAAAAECAYAAACp8Z5+AAAAEklEQVR4nGP4z8DwHxkzkC4AADxAH+HggXe0AAAAAElFTkSuQmCC");
         assert_eq!(&data[..4], &[255, 0, 0, 255]);
     }
 

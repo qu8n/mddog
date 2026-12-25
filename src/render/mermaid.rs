@@ -6,6 +6,7 @@ use mermaid_rs_renderer::{RenderOptions, Theme as MTheme};
 use resvg::usvg::Tree;
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -16,20 +17,22 @@ fn hex(c: u32) -> String {
 /// Series colors for pie slices, the same in every theme.
 const SERIES: [&str; 8] = ["#4c78a8", "#f58518", "#54a24b", "#e45756", "#72b7b2", "#eeca3b", "#b279a2", "#9d755d"];
 
+type Memo = HashMap<(u64, String), Option<Rc<Tree>>>;
+
 thread_local! {
-    /// The current page's diagrams, built once each and kept until the next `prefetch`, so a resize or a
-    /// `<details>` toggle draws them again without building them again. Only `load` changes the theme, and it
-    /// calls `prefetch`.
-    static MEMO: RefCell<HashMap<String, Option<Rc<Tree>>>> = RefCell::default();
+    /// The current page's diagrams by theme and source, so a resize, a `<details>` toggle or a reload builds only
+    /// new ones, and engines with different themes can share a thread.
+    static MEMO: RefCell<Memo> = RefCell::default();
 }
 
 /// The diagram as an SVG tree, in the theme's diagram colors, on the page's own background.
 pub fn tree(src: &str, th: &Theme) -> Option<Rc<Tree>> {
-    if let Some(t) = MEMO.with_borrow(|m| m.get(src).cloned()) {
+    let key = (look(th), src.to_string());
+    if let Some(t) = MEMO.with_borrow(|m| m.get(&key).cloned()) {
         return t;
     }
     let t = build(src, th).map(Rc::new);
-    MEMO.with_borrow_mut(|m| m.insert(src.to_string(), t.clone()));
+    MEMO.with_borrow_mut(|m| m.insert(key, t.clone()));
     t
 }
 
@@ -37,7 +40,14 @@ fn build(src: &str, th: &Theme) -> Option<Tree> {
     svg_tree(svg(src, th)?.as_bytes())
 }
 
-/// Forgets the last page's diagrams and builds the ones layout will draw on several threads, so the first
+/// The parts of the theme that `svg` reads.
+fn look(th: &Theme) -> u64 {
+    let mut h = std::hash::DefaultHasher::new();
+    (th.dark, th.bg, th.text, th.code_bg, th.alt_bg, th.diagram_fill, th.diagram_border, th.diagram_line, th.diagram_label_bg, &th.font_body).hash(&mut h);
+    h.finish()
+}
+
+/// Forgets the diagrams the page no longer has and builds the new ones layout will draw on several threads, so the first
 /// layout finds them ready instead of building each in turn. A flowchart takes about 14 ms.
 pub fn prefetch(blocks: &[Block], th: &Theme) {
     let mut srcs = vec![];
@@ -48,6 +58,10 @@ pub fn prefetch(blocks: &[Block], th: &Theme) {
     });
     srcs.sort_unstable();
     srcs.dedup();
+    let look = look(th);
+    let mut memo = MEMO.take();
+    memo.retain(|(l, src), _| *l == look && srcs.binary_search(&src.as_str()).is_ok());
+    srcs.retain(|src| !memo.contains_key(&(look, src.to_string())));
     let workers = std::thread::available_parallelism().map_or(4, usize::from).min(srcs.len());
     let next = AtomicUsize::new(0);
     let (srcs_ref, next_ref) = (&srcs, &next);
@@ -64,7 +78,8 @@ pub fn prefetch(blocks: &[Block], th: &Theme) {
         let handles: Vec<_> = (0..workers).filter_map(|_| std::thread::Builder::new().stack_size(crate::render::STACK).spawn_scoped(s, work).ok()).collect();
         handles.into_iter().flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e))).collect()
     });
-    MEMO.set(done.into_iter().map(|(src, t)| (src, t.map(Rc::new))).collect());
+    memo.extend(done.into_iter().map(|(src, t)| ((look, src), t.map(Rc::new))));
+    MEMO.set(memo);
 }
 
 fn svg(src: &str, th: &Theme) -> Option<String> {
@@ -169,10 +184,10 @@ mod tests {
         let md = "```mermaid\nflowchart LR\n  A --> B\n```\n\n<details><summary>s</summary>\n\n```mermaid\nflowchart LR\n  C --> D\n```\n\n</details>\n";
         super::prefetch(&crate::render::doc::parse(md).blocks, &th);
         let held = super::MEMO.with_borrow(|m| m.keys().cloned().collect::<Vec<_>>());
-        assert_eq!(held, ["flowchart LR\n  A --> B"]);
+        assert_eq!(held.iter().map(|k| k.1.as_str()).collect::<Vec<_>>(), ["flowchart LR\n  A --> B"]);
         // Every layout of the page shares the one tree, and the closed diagram is kept once it is drawn.
-        let a = super::tree(&held[0], &th).unwrap();
-        assert!(std::rc::Rc::ptr_eq(&a, &super::tree(&held[0], &th).unwrap()));
+        let a = super::tree(&held[0].1, &th).unwrap();
+        assert!(std::rc::Rc::ptr_eq(&a, &super::tree(&held[0].1, &th).unwrap()));
         assert!(super::tree("flowchart LR\n  C --> D", &th).is_some());
         assert_eq!(super::MEMO.with_borrow(std::collections::HashMap::len), 2);
         // The next page starts afresh.

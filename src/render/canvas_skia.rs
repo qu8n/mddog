@@ -152,8 +152,10 @@ impl<'a> Canvas<'a> {
         let (paint, t) = (self.paint(self.st.stroke), self.transform());
         let (cap, join) = if self.st.round { (LineCap::Round, LineJoin::Round) } else { (LineCap::Butt, LineJoin::Miter) };
         let s = Stroke { width: self.st.width as f32, line_cap: cap, line_join: join, ..Stroke::default() };
+        // tiny-skia's own path for lines of 1 px or less draws curves wrong where the tile's top cuts them.
+        let Some(outline) = p.stroke(&s, self.z) else { return };
         let m = mask(&mut self.mask, self.st.clip, self.px.width(), self.px.height());
-        self.px.stroke_path(p, &paint, &s, t, m);
+        self.px.fill_path(&outline, &paint, FillRule::Winding, t, m);
     }
 
     pub fn image(&mut self, x: f64, y: f64, w: f64, h: f64, b: &Bitmap) {

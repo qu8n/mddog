@@ -205,11 +205,7 @@ fn draw(engine: &mut Option<Engine>, job: &Job) -> Option<Drawn> {
     });
     e.set_gutter(crate::config::get().line_numbers);
     e.set_display_p3(job.display_p3);
-    if (e.scale.get() - job.scale).abs() > f64::EPSILON {
-        e.rescale(job.scale, css_w, css_max);
-    } else {
-        e.resize(css_w, css_max);
-    }
+    e.set_size(job.scale, css_w, css_max);
     let src = read_start(&k.path)?;
     let base = crate::render::images::base_dir(&k.path, false);
     let callouts = crate::config::get().callouts;

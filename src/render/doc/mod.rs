@@ -279,6 +279,15 @@ fn only_comments(h: &str) -> bool {
     rest.trim().is_empty()
 }
 
+/// Inline tags start too, but inside a block that already has its lines.
+fn starts_block(ev: &Event) -> bool {
+    match ev {
+        Event::Start(t) => !matches!(t, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Superscript | Tag::Subscript | Tag::Link { .. } | Tag::Image { .. }),
+        Event::Rule => true,
+        _ => false,
+    }
+}
+
 /// GitHub draws an alert only at the top level and with a body. Anywhere else it is a quote that starts with
 /// the literal marker.
 fn demote(kind: Alert, marker: Option<Marker>, mut blocks: Vec<Block>, line: u32) -> Block {
@@ -1219,8 +1228,9 @@ pub fn parse_for(src: &str, callouts: Callouts, dark: bool) -> Doc {
     let (front, at) = front_matter(src, o);
     let rest = Parser::new_ext(&src[at..], o).into_offset_iter().map(|(ev, r)| (ev, r.start + at..r.end + at));
     for (ev, range) in front.into_iter().chain(rest) {
-        let top = b.stack.len() == 1 && b.code.is_none() && b.table.is_none() && matches!(ev, Event::Start(_) | Event::Rule);
-        let next = top.then(|| (line(range.start), line(range.end.saturating_sub(1).max(range.start))));
+        let top = b.stack.len() == 1 && b.code.is_none() && b.table.is_none() && starts_block(&ev);
+        let last = line(range.end.saturating_sub(1).max(range.start));
+        let next = top.then(|| (line(range.start), last));
         if let Some((i, end)) = alert.take()
             && matches!(ev, Event::Start(Tag::Paragraph))
             && line_breaks(&src[end..range.start]) == 1
@@ -1262,7 +1272,8 @@ pub fn parse_for(src: &str, callouts: Callouts, dark: bool) -> Doc {
             cur = next;
         }
         while b.stack[0].blocks.len() > lines.len() {
-            lines.push(cur);
+            // Raw HTML can hold a block open past the event that began it.
+            lines.push(if next.is_some() { cur } else { cur.map(|(first, end)| (first, end.max(last))) });
         }
         if next.is_some() {
             cur = next;

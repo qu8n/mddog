@@ -19,7 +19,7 @@ pub enum TokenKind {
     Added,
     Removed,
     Meta,
-    /// A plain identifier (`pl-s1`), which GitHub's highlighter colors like a string.
+    /// A plain identifier (`pl-s1`), drawn as text.
     Ident,
     /// A tag or JSON key (`pl-ent`).
     Tag,

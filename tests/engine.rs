@@ -1518,3 +1518,83 @@ fn each_cell_highlights_at_its_own_height() {
     let heights: Vec<(f64, f64)> = rects[n..].iter().map(|r| (r[1], r[3])).collect();
     assert_eq!(heights, [(cy, ch), (ty, th)]);
 }
+
+#[test]
+fn inline_markup_keeps_a_paragraph_s_first_line() {
+    for src in ["alpha\n**beta**\n", "alpha\n[b](c)\ngamma\n", "a\nb\n*c*\n"] {
+        let b = engine(src).layout().blocks[0];
+        assert_eq!((b.start, b.end), (1, src.lines().count() as u32), "{src:?}");
+    }
+}
+
+fn pixels(e: &Engine) -> (usize, Vec<u8>) {
+    let s = e.snapshot(0.0, e.layout().height, 2.0, |n| Some(vec![0; n])).unwrap();
+    (s.width, s.rgba)
+}
+
+#[test]
+fn engines_with_different_themes_share_a_thread() {
+    let md = "```mermaid\ngraph LR\n  A --> B\n```\n";
+    let light = engine(md);
+    let first = pixels(&light);
+    let dark = Engine::new(640.0, 2.0, false);
+    dark.load(md, std::path::Path::new("."), false, mddog::theme::builtin("github-dark").unwrap(), mddog::render::doc::Callouts::Github);
+    light.resize(500.0, f64::INFINITY);
+    light.resize(640.0, f64::INFINITY);
+    assert!(pixels(&light) == first, "the light page drew the dark page's diagram");
+}
+
+#[test]
+fn a_change_reports_every_pixel_it_changed() {
+    let e = engine(&format!("# Title\n\nalpha beta gamma beta\n\n```\ncode\nmore\nlines\n```\n\n```\n{}\n```\n\n```mermaid\ngraph LR\n  A --> B\n```\n", "x".repeat(400)));
+    let h = e.layout().height;
+    let code = e.layout().blocks[2];
+    let spots = (0..60).flat_map(|dy| (560..640).step_by(4).map(move |x| (f64::from(x), code.top + f64::from(dy))));
+    let (x, y) = spots.into_iter().find(|&(x, y)| !e.hover(x, y).1.is_empty()).expect("no copy button");
+    e.hover(-1.0, -1.0);
+    let check = |name: &str, change: &dyn Fn() -> Vec<[f64; 4]>| {
+        let (w, before) = pixels(&e);
+        let boxes = change();
+        let after = pixels(&e).1;
+        assert!(before != after, "{name} changed nothing");
+        let stray = before.as_chunks::<4>().0.iter().zip(after.as_chunks::<4>().0).enumerate().filter(|(i, (a, b))| {
+            let (x, y) = ((i % w) as f64 / 2.0, (i / w) as f64 / 2.0);
+            a != b && !boxes.iter().any(|r| x >= r[0].floor() - 0.5 && x <= (r[0] + r[2]).ceil() && y >= r[1].floor() - 0.5 && y <= (r[1] + r[3]).ceil())
+        });
+        assert_eq!(stray.count(), 0, "{name} changed pixels outside the boxes it reported");
+    };
+    check("hover", &|| e.hover(x, y).1);
+    check("press", &|| if let Press::Copy { rects, .. } = e.press(x, y) { rects } else { vec![] });
+    check("reset copy", &|| e.reset_copy());
+    check("unhover", &|| e.hover(-1.0, -1.0).1);
+    check("search", &|| e.search("beta", None).concat());
+    check("next match", &|| e.search_current(1));
+    check("select", &|| e.select(Select::Range(0.0, 0.0, 2000.0, h)).1);
+    check("deselect", &|| e.select(Select::Clear).1);
+    check("scroll sideways", &|| e.code_scroll_view(0.0, h, 80.0));
+    check("expand", &|| e.expand(0, 0.0, 200.0));
+    check("collapse", &|| e.collapse());
+}
+
+/// Where a tile cuts a shape, antialiasing can round its edge otherwise. A glyph left out differs by far more.
+const ROUNDING: u8 = 40;
+
+#[test]
+fn a_page_drawn_in_strips_is_the_page_drawn_whole() {
+    let fallbacks = "اردو نستعلیق میں\n\nที่นี่ น้ำ ปี่ ผู้\n\nZ̸̢͕̈́a̶l̷͍̎g̵o ẤẬ\n\n# ที่ Ấ\n".to_string();
+    let docs = ["fixtures/gfm.md", "fixtures/math/edge-cases.md", "fixtures/math/factorion-math.md", "fixtures/math/transformer-blocks-readme.md"].map(|f| std::fs::read_to_string(f).unwrap());
+    let at_2x = docs.iter().chain([&fallbacks]).map(|d| (d, 2.0));
+    for (n, (src, scale)) in at_2x.chain([(&docs[1], 1.0), (&docs[3], 1.0)]).enumerate() {
+        let e = Engine::new(640.0, scale, false);
+        e.set_offline(true);
+        e.load(src, std::path::Path::new("fixtures"), false, mddog::theme::builtin("github-light").unwrap(), mddog::render::doc::Callouts::Github);
+        let draw = |y: usize, h: usize| e.snapshot(y as f64 / scale, h as f64 / scale, scale, |n| Some(vec![0; n])).unwrap();
+        let whole = draw(0, (e.layout().height * scale).ceil() as usize);
+        let row = whole.width * 4;
+        for y in (0..whole.height).step_by(101) {
+            let strip = draw(y, 101.min(whole.height - y));
+            let off = strip.rgba.iter().zip(&whole.rgba[y * row..]).position(|(a, b)| a.abs_diff(*b) > ROUNDING);
+            assert_eq!(off.map(|i| y + i / row), None, "document {n}: the first row that differs");
+        }
+    }
+}

@@ -77,6 +77,15 @@ impl From<Decoded> for Image {
     }
 }
 
+const CAPPED_SIDE: u32 = 8192;
+const CAPPED_BYTES: u64 = 128 << 20;
+
+/// Whether a picture inside a capped SVG is worth decoding. Bytes in no known format are an SVG, or draw nothing.
+fn small(data: &[u8]) -> bool {
+    let Ok(r) = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format() else { return false };
+    r.format().is_none() || r.into_dimensions().is_ok_and(|(w, h)| w.max(h) <= CAPPED_SIDE && u64::from(w) * u64::from(h) * 4 <= CAPPED_BYTES)
+}
+
 /// `capped` limits the decoded size, for a preview nobody asked to load.
 fn decoded(data: &[u8], capped: bool, dark: bool) -> Option<Decoded> {
     let head = &data[..data.len().min(512)];
@@ -85,12 +94,13 @@ fn decoded(data: &[u8], capped: bool, dark: bool) -> Option<Decoded> {
         if capped && data.len() > 1 << 20 {
             return None;
         }
-        return crate::render::svg::svg_tree(&crate::render::svg::for_scheme(data, dark)).map(|t| Decoded::Svg(Box::new(t)));
+        let keep = if capped { small } else { |_: &[u8]| true };
+        return crate::render::svg::svg_tree_with(&crate::render::svg::for_scheme(data, dark), keep).map(|t| Decoded::Svg(Box::new(t)));
     }
     let mut reader = image::ImageReader::new(std::io::Cursor::new(data)).with_guessed_format().ok()?;
     if capped {
         let mut limits = image::Limits::default();
-        (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(8192), Some(8192), Some(128 << 20));
+        (limits.max_image_width, limits.max_image_height, limits.max_alloc) = (Some(CAPPED_SIDE), Some(CAPPED_SIDE), Some(CAPPED_BYTES));
         reader.limits(limits);
     }
     let im = reader.decode().ok()?.to_rgba8();
@@ -408,5 +418,35 @@ mod tests {
         svg.push_str("</svg>");
         assert!(super::decoded(svg.as_bytes(), true, false).is_none());
         assert!(super::decoded(svg.as_bytes(), false, false).is_some());
+    }
+
+    #[test]
+    fn a_capped_load_skips_a_huge_picture_inside_an_svg() {
+        let draws = |side: u32, capped: bool| {
+            let mut png = vec![];
+            image::GrayImage::new(side, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+            let svg = format!("<svg xmlns='http://www.w3.org/2000/svg' width='4' height='4'><image href='data:image/png;base64,{}' width='4' height='4'/></svg>", base64(&png));
+            matches!(super::decoded(svg.as_bytes(), capped, false), Some(super::Decoded::Svg(t)) if t.root().has_children())
+        };
+        assert!(draws(8, true) && draws(9000, false));
+        assert!(!draws(9000, true));
+    }
+
+    /// `term::kitty` has one, but `render` stays apart from `term`.
+    fn base64(b: &[u8]) -> String {
+        const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let digits = |c: &[u8]| {
+            (0..4)
+                .map(|i| {
+                    if i > c.len() {
+                        '='
+                    } else {
+                        let n = u32::from(c[0]) << 16 | u32::from(*c.get(1).unwrap_or(&0)) << 8 | u32::from(*c.get(2).unwrap_or(&0));
+                        ABC[(n >> (18 - 6 * i) & 63) as usize] as char
+                    }
+                })
+                .collect::<String>()
+        };
+        b.chunks(3).map(digits).collect()
     }
 }

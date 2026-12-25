@@ -1019,7 +1019,9 @@ impl Viewer {
                 false
             }
             Action::ToggleToc => {
-                self.rerender_keep();
+                if !self.resize_in_place() {
+                    self.rerender_keep();
+                }
                 false
             }
             Action::ToggleWrap => {
@@ -1786,7 +1788,7 @@ impl Viewer {
         let theme = self.shown.theme();
         self.needs_clear |= !std::ptr::eq(theme, self.theme);
         self.theme = theme;
-        self.size_engine(css_width);
+        self.engine.set_size(self.scale, css_width, self.max_css());
         self.app.collapse();
         self.touched = false;
         self.engine.set_line_shift(u32::from(self.code));

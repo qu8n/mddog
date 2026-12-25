@@ -281,11 +281,16 @@ impl Engine {
         self.still.set(on);
     }
 
-    pub fn rescale(&self, scale: f64, width: f64, max_width: f64) {
-        let ratio = (scale / self.scale.get()) as f32;
+    /// Sizes the page for the `load` that follows, without laying out the old one.
+    pub fn set_size(&self, scale: f64, width: f64, max_width: f64) {
         self.scale.set(scale);
         self.width.set(width);
         self.max_width.set(max_width);
+    }
+
+    pub fn rescale(&self, scale: f64, width: f64, max_width: f64) {
+        let ratio = (scale / self.scale.get()) as f32;
+        self.set_size(scale, width, max_width);
         let mut st = self.st.borrow_mut();
         // Sideways offsets are in layout pixels, so they scale with the page to stay on the same text.
         self.relayout_at(&mut st, ratio);
@@ -310,7 +315,9 @@ impl Engine {
         let s = self.scale.get() as f32;
         let (top, bottom) = (y as f32 * s, (y + h) as f32 * s);
         let page = &st.page;
-        let items: Vec<u32> = page.items.iter().enumerate().filter(|(_, it)| it.y <= bottom && it.y + it.h >= top - 2.0).map(|(i, _)| i as u32).collect();
+        // Some fonts draw outside the line's box: stacked accents above it, and tall math or Urdu below.
+        let near = |it: &crate::render::page::Item| it.y - it.h / 2.0 <= bottom && it.y + it.h * 1.5 >= top;
+        let items: Vec<u32> = page.items.iter().enumerate().filter(|(_, it)| near(it)).map(|(i, _)| i as u32).collect();
         let State { fonts, page, th, ov, .. } = &mut *st;
         let cx = Ctx { page, th, scale: s, ov, smooth: self.smooth, display_p3: self.display_p3.get(), buttons: !self.still.get() };
         raster::render_into(fonts, &cx, top, height, width, &items, scale / self.scale.get(), dst);
@@ -440,10 +447,11 @@ impl Engine {
         vec![self.css((0.0, e.y, st.page.w, e.h))]
     }
 
+    /// The full rows a button is on: its label is drawn beside it.
     fn btn_rect(&self, st: &State, b: usize) -> Rect {
         let s = self.scale.get() as f32;
         let b = &st.page.buttons[b];
-        self.css((b.x - 4.0 * s, b.y - 4.0 * s, b.w + 8.0 * s, b.h + 8.0 * s))
+        self.css((0.0, b.y - 4.0 * s, st.page.w, b.h + 8.0 * s))
     }
 
     fn px(&self, v: f64) -> f32 {
