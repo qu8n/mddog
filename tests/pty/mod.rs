@@ -267,6 +267,7 @@ pub fn start_sized(exe: &std::path::Path, args: &[&str], dir: Option<&std::path:
         .env_remove("ZELLIJ")
         .env("MDDOG_CACHE_DIR", test_cache())
         .env_remove("OSC7577_TOKEN")
+        .env_remove("MDDOG_REX_BLOCK")
         // Over SSH, `open_links = "auto"` leaves links to the terminal, so a test run over SSH sees what a local one does.
         .env_remove("SSH_CONNECTION")
         .env_remove("SSH_CLIENT")

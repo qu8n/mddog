@@ -21,6 +21,7 @@ pub(crate) fn run_at(file: &Path, source_line: Option<u32>) -> Result<(), String
     let line = resolve(visual.as_deref(), editor.as_deref());
     let name = line.split_whitespace().next().and_then(|p| Path::new(p).file_name()).map_or_else(|| line.to_string(), |n| n.to_string_lossy().into_owned());
     let mut c = command(line, file);
+    c.env_remove(crate::rex_plugin::VIEWER);
     match source_line {
         Some(line) => c.env("MDDOG_SOURCE_LINE", line.to_string()),
         None => c.env_remove("MDDOG_SOURCE_LINE"),

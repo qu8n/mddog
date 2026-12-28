@@ -22,7 +22,7 @@ use crate::term::kitty::{self, Shm};
 use crate::term::screen;
 use crate::term::{self, Click, Input, Key, Probe, Size, Tty};
 use crate::theme::Theme;
-use crate::{config, editor, resume, trace, watch};
+use crate::{config, editor, resume, rex_plugin, trace, watch};
 
 #[cfg(debug_assertions)]
 mod check;
@@ -311,6 +311,8 @@ pub struct Viewer {
     rx: Receiver<Event>,
     tx: Sender<Event>,
     paused: Arc<AtomicBool>,
+    /// Set by `SIGTERM` itself, ahead of the `Quit` event.
+    terminated: Arc<AtomicBool>,
     probe: Probe,
     /// Device pixels per CSS pixel on the page: the display's scale times the font zoom (see `page_scale`).
     scale: f64,
@@ -429,6 +431,8 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
             }
         })
     };
+    let terminated = Arc::new(AtomicBool::new(false));
+    let _ = signal_hook::flag::register(libc::SIGTERM, terminated.clone());
     if let Ok(mut signals) = signal_hook::iterator::Signals::new([libc::SIGWINCH, libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1]) {
         let tx = tx.clone();
         std::thread::spawn(move || {
@@ -554,6 +558,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         rx,
         tx,
         paused,
+        terminated,
         probe,
         scale,
         display,
@@ -2402,11 +2407,20 @@ impl Viewer {
     fn edit(&mut self) {
         let before = self.stamp.clone();
         let line = self.engine.source_line(self.view_css().0);
+        let in_block = std::env::var_os(rex_plugin::VIEWER).is_some();
+        if in_block {
+            self.tty.write(rex_plugin::EDITOR_OPENED.as_bytes());
+        }
         self.leave_screen();
         trace::mark("editor start");
-        let result = editor::run_at(&self.file, line);
+        // A viewer told to quit would take the editor, and what was typed in it, down with it.
+        let result = if self.terminated.load(Ordering::SeqCst) { Ok(()) } else { editor::run_at(&self.file, line) };
         trace::mark("editor exit");
         self.enter_screen(true);
+        if in_block {
+            self.tty.write(rex_plugin::EDITOR_CLOSED.as_bytes());
+            self.tty.flush();
+        }
         match result {
             Err(e) => self.notify(&e),
             Ok(()) if self.stamp != before && self.loaded => self.notify("Reloaded"),
