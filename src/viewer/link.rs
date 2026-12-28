@@ -38,18 +38,28 @@ fn scheme(url: &str) -> Option<&str> {
     (c.next()?.is_ascii_alphabetic() && c.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'))).then_some(s)
 }
 
+/// How the viewer shows a file.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileKind {
+    Markdown,
+    Code,
+    Image,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Follow {
     /// Shows the Markdown file in the viewer, at the heading with this id, if any.
     Show(PathBuf, Option<String>),
     Code(PathBuf, Option<u32>),
+    Image(PathBuf),
     /// Opens nothing and says why. Nothing local goes to the system's `open`, which would run a
     /// `.command` or an app that a cloned repo links to.
     Refuse(String),
 }
 
 /// Where a `File` link goes from a page in `dir`. The file must be in the repo (else the home folder, else `dir`)
-/// as local images must be. Markdown shows as a page, other text as code. A folder opens its README, as on GitHub.
+/// as local images must be. Markdown shows as a page, an image as a picture, and
+/// other text as code, as does an SVG when the link names a line. A folder opens its README, as on GitHub.
 pub fn follow(url: &str, dir: &Path) -> Follow {
     let raw = url.split(['?', '#']).next().unwrap_or(url);
     let shown = decode(raw);
@@ -66,31 +76,65 @@ pub fn follow(url: &str, dir: &Path) -> Follow {
     }
     match found {
         Some(path) if !shown.ends_with('/') && super::picker::listed(Path::new(&shown)) => Follow::Show(path, heading),
-        Some(path) if !shown.ends_with('/') => match read_code(&path) {
-            Ok(_) => Follow::Code(path, heading.as_deref().and_then(line)),
-            Err(why) => Follow::Refuse(why),
-        },
+        Some(path) if !shown.ends_with('/') => {
+            let line = heading.as_deref().and_then(line);
+            if line.is_none() && crate::render::images::is_image(&path) {
+                return match check_size(&path, IMAGE_LIMIT) {
+                    Ok(()) => Follow::Image(path),
+                    Err(why) => Follow::Refuse(why),
+                };
+            }
+            match read_code(&path) {
+                Ok(_) => Follow::Code(path, line),
+                Err(why) => Follow::Refuse(why),
+            }
+        }
         _ => Follow::Refuse(format!("Can't open {shown}: no such file in this repo")),
     }
 }
 
 pub const CODE_LIMIT: u64 = 1 << 20;
 
-pub fn read_code(path: &Path) -> Result<Vec<u8>, String> {
-    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
-    let cant = |e: std::io::Error| format!("Can't open {name}: {}", crate::error::io(&e));
-    if !std::fs::metadata(path).map_err(cant)?.is_file() {
-        return Err(format!("Not a text file: {name}"));
-    }
+const IMAGE_LIMIT: u64 = 64 << 20;
+
+fn name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+fn cant_open(path: &Path, e: &std::io::Error) -> String {
+    format!("Can't open {}: {}", name(path), crate::error::io(e))
+}
+
+fn too_big(path: &Path, limit: u64) -> String {
+    format!("Too big to show: {} is over {} MB", name(path), limit >> 20)
+}
+
+fn check_size(path: &Path, limit: u64) -> Result<(), String> {
+    let len = std::fs::metadata(path).map_err(|e| cant_open(path, &e))?.len();
+    if len > limit { Err(too_big(path, limit)) } else { Ok(()) }
+}
+
+fn read_up_to(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let cant = |e: std::io::Error| cant_open(path, &e);
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).map_err(cant)?, CODE_LIMIT + 1), &mut bytes).map_err(cant)?;
-    if bytes.len() as u64 > CODE_LIMIT {
-        return Err(format!("Too big to show: {name} is over {} MB", CODE_LIMIT >> 20));
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).map_err(cant)?, limit + 1), &mut bytes).map_err(cant)?;
+    if bytes.len() as u64 > limit { Err(too_big(path, limit)) } else { Ok(bytes) }
+}
+
+pub fn read_code(path: &Path) -> Result<Vec<u8>, String> {
+    let not_text = || format!("Not a text file: {}", name(path));
+    if !std::fs::metadata(path).map_err(|e| cant_open(path, &e))?.is_file() {
+        return Err(not_text());
     }
-    if crate::render::media::looks_binary(&bytes) {
-        return Err(format!("Not a text file: {name}"));
+    let bytes = read_up_to(path, CODE_LIMIT)?;
+    if crate::render::media::looks_binary(&bytes) { Err(not_text()) } else { Ok(bytes) }
+}
+
+pub fn read_image(path: &Path) -> Result<Vec<u8>, String> {
+    if !crate::render::images::is_image(path) {
+        return Err(format!("Can't show {} as an image", name(path)));
     }
-    Ok(bytes)
+    read_up_to(path, IMAGE_LIMIT)
 }
 
 pub fn line(fragment: &str) -> Option<u32> {
@@ -485,6 +529,30 @@ mod tests {
         }
         assert_eq!(follow("Makefile", &dir), Follow::Code(dir.join("Makefile"), None));
         assert_eq!(follow("setup.command", &dir), Follow::Code(dir.join("setup.command"), None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_local_image_opens_as_a_picture_whatever_its_name() {
+        let dir = std::env::temp_dir().join(format!("mddog-image-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        image::RgbImage::new(2, 1).save(dir.join("a b.png")).unwrap();
+        std::fs::copy(dir.join("a b.png"), dir.join("shot")).unwrap();
+        std::fs::write(dir.join("fake.png"), "just text\n").unwrap();
+        std::fs::write(dir.join("cut.png"), b"\x89PNG\r\n\x1a\n\0\0").unwrap();
+        std::fs::write(dir.join("i.svg"), "<svg xmlns='http://www.w3.org/2000/svg' width='4' height='2'/>\n").unwrap();
+        std::fs::write(dir.join("page.html"), "<svg></svg>\n").unwrap();
+        let huge = std::fs::File::options().append(true).open(dir.join("shot")).unwrap();
+        let dir = std::fs::canonicalize(&dir).unwrap();
+        assert_eq!(follow("a%20b.png?raw=1", &dir), Follow::Image(dir.join("a b.png")));
+        assert_eq!(follow("shot", &dir), Follow::Image(dir.join("shot")));
+        assert_eq!(follow("i.svg", &dir), Follow::Image(dir.join("i.svg")));
+        assert_eq!(follow("i.svg#L1", &dir), Follow::Code(dir.join("i.svg"), Some(1)));
+        assert_eq!(follow("page.html", &dir), Follow::Code(dir.join("page.html"), None));
+        assert_eq!(follow("fake.png", &dir), Follow::Code(dir.join("fake.png"), None));
+        assert_eq!(follow("cut.png", &dir), Follow::Refuse("Not a text file: cut.png".into()));
+        huge.set_len(IMAGE_LIMIT + 1).unwrap();
+        assert_eq!(follow("shot", &dir), Follow::Refuse("Too big to show: shot is over 64 MB".into()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
