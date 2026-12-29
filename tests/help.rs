@@ -2334,6 +2334,25 @@ fn the_pointer_shape_follows_the_mouse() {
 }
 
 #[test]
+fn tmux_passes_the_pointer_shape_on() {
+    let path = fake_tmux("tmux-pointer", "echo \"1 $(date +%s) 256,clipboard,kittygraphics,sync\"");
+    let dir = scratch("tmux-pointer-page");
+    let file = dir.join("a.md");
+    let words = "loremipsumdolorsitamet consecteturadipiscingelit ".repeat(200);
+    std::fs::write(&file, format!("[{words}](https://example.com)\n")).unwrap();
+    let Viewer { mut child, mut tty, out } = open(file.to_str().unwrap(), 80, &[("TMUX", "/tmp/tmux-1/default,1,0"), ("PATH", &path)]);
+    let drawn = wait_for(&out, 0, b"a=p,");
+    tty.write_all(b"\x1b[<35;40;4M").unwrap();
+    let hand = wait_for(&out, drawn, b"\x1bPtmux;\x1b\x1b]22;pointer\x1b\x1b\\\x1b\\");
+    tty.write_all(b"q").unwrap();
+    let quit = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(find(&out.lock().unwrap()[hand..], b"\x1bPtmux;\x1b\x1b]22;\x1b\x1b\\\x1b\\").is_some(), "quitting did not reset the pointer");
+    assert_eq!(quit, Some(true));
+}
+
+#[test]
 fn the_status_row_shows_the_hovered_link_url() {
     let dir = scratch("link-url");
     let file = dir.join("a.md");

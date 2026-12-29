@@ -2334,7 +2334,8 @@ impl Viewer {
         self.paused.store(true, Ordering::SeqCst);
         // Past one input poll, the input thread has seen `paused` and leaves the editor's keys alone.
         std::thread::sleep(INPUT_POLL + Duration::from_millis(10));
-        let mut out = String::new();
+        // Before the images go: tmux drops a passthrough while it waits to redraw the pane.
+        let mut out = term::pointer("");
         self.cache.free_all(&mut out);
         // Leaving sends ESC[2J, which deletes the previews in Rex while they look held.
         if let Some(pk) = self.preview.as_mut() {
@@ -2642,7 +2643,8 @@ impl Viewer {
 
     fn shutdown(&mut self) {
         self.loader = None;
-        let mut out = String::new();
+        // Before the images go: tmux drops a passthrough while it waits to redraw the pane.
+        let mut out = term::pointer("");
         self.cache.free_all(&mut out);
         if let Some(pk) = self.preview.as_mut() {
             pk.free_all(&mut out);

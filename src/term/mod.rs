@@ -440,16 +440,22 @@ fn parse_probe(buf: &[u8]) -> (Probe, Vec<u8>) {
 /// Mode 1003 reports every move, so hover works with no button held.
 pub const MOUSE_ON: &str = "\x1b[?1003h\x1b[?1006h";
 pub const PIXEL_MOUSE_ON: &str = "\x1b[?1016h";
-/// Also puts the pointer shape back (OSC 22), which hover may have changed.
-pub const MOUSE_OFF: &str = "\x1b[?1003l\x1b[?1006l\x1b[?1016l\x1b]22;\x1b\\";
+pub const MOUSE_OFF: &str = "\x1b[?1003l\x1b[?1006l\x1b[?1016l";
 /// Kitty keyboard flag 1, so Cmd-C reaches the viewer as `CSI 99;9u`.
 /// Pop it before leaving the alternate screen: each screen keeps its own stack.
 pub const KEYS_ON: &str = "\x1b[>1u";
 pub const KEYS_OFF: &str = "\x1b[<1u";
 
-/// Asks the terminal for a pointer shape (OSC 22). Terminals without OSC 22 ignore it.
+/// Asks the terminal for a pointer shape (OSC 22), or for its own with an empty one. Terminals without OSC 22
+/// ignore it.
 pub fn pointer(shape: &str) -> String {
-    format!("\x1b]22;{shape}\x1b\\")
+    pointer_for(shape, std::env::var_os("TMUX").is_some())
+}
+
+/// tmux drops a program's OSC 22, so there it goes in a passthrough, which tmux sends on only with
+/// `allow-passthrough` on.
+fn pointer_for(shape: &str, tmux: bool) -> String {
+    if tmux { format!("\x1bPtmux;\x1b\x1b]22;{shape}\x1b\x1b\\\x1b\\") } else { format!("\x1b]22;{shape}\x1b\\") }
 }
 
 pub fn size_of(fd: i32) -> Size {
@@ -473,9 +479,10 @@ pub fn enter(pixel_mouse: bool, title: bool) -> String {
     format!("{}\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[2J\x1b[H{MOUSE_ON}{KEYS_ON}{SCHEME_ON}{}", if title { "\x1b[22;0t" } else { "" }, if pixel_mouse { PIXEL_MOUSE_ON } else { "" })
 }
 
-/// Undoes `enter`. Rex keeps no saved titles, so an empty title first gives it back its own.
+/// Undoes `enter`, and puts back the pointer shape, which hover may have changed. Rex keeps no saved titles, so an
+/// empty title first gives it back its own.
 pub fn leave(title: bool) -> String {
-    format!("{MOUSE_OFF}{KEYS_OFF}{SCHEME_OFF}\x1b[0m\x1b[2J\x1b[?25h\x1b[?7h\x1b[?1049l{}", if title { "\x1b]2;\x1b\\\x1b[23;0t" } else { "" })
+    format!("{MOUSE_OFF}{}{KEYS_OFF}{SCHEME_OFF}\x1b[0m\x1b[2J\x1b[?25h\x1b[?7h\x1b[?1049l{}", pointer(""), if title { "\x1b]2;\x1b\\\x1b[23;0t" } else { "" })
 }
 
 /// Sets the window title, which terminals such as Rex show on the tab.
@@ -952,6 +959,12 @@ mod tests {
     fn entering_asks_for_scheme_reports_and_the_scheme() {
         assert!(enter(false, true).contains("\x1b[?2031h\x1b[?996n"), "a return from the editor would miss a scheme change");
         assert!(leave(true).contains("\x1b[?2031l"));
+    }
+
+    #[test]
+    fn tmux_gets_the_pointer_shape_in_a_passthrough() {
+        assert_eq!(pointer_for("pointer", false), "\x1b]22;pointer\x1b\\");
+        assert_eq!(pointer_for("pointer", true), "\x1bPtmux;\x1b\x1b]22;pointer\x1b\x1b\\\x1b\\");
     }
 
     #[test]
