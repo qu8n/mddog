@@ -11,7 +11,7 @@ use super::chrome::{self, Chrome};
 use super::clipboard;
 use super::keys::Cmd;
 use super::kitty_order;
-use super::link::{self, Link};
+use super::link::{self, FileKind, Link};
 use super::loading::Loader;
 use super::picker::{self, Area, Pick, Picker};
 use super::position;
@@ -246,8 +246,28 @@ fn zoom_start_at(start: Size, size: Size, rex: bool, hidpi: bool, early: bool, c
     if (early || stand_in(start) || other_screen) && !stand_in(size) { size } else { start }
 }
 
-fn read_page(file: &Path, code: bool) -> Result<Vec<u8>, String> {
-    if code { link::read_code(file) } else { std::fs::read(file).map_err(|e| format!("Can't open {}: {}", file.display(), crate::error::io(&e))) }
+fn read_page(file: &Path, kind: FileKind) -> Result<Vec<u8>, String> {
+    match kind {
+        FileKind::Markdown => std::fs::read(file).map_err(|e| format!("Can't open {}: {}", file.display(), crate::error::io(&e))),
+        FileKind::Code => link::read_code(file),
+        FileKind::Image => link::read_image(file),
+    }
+}
+
+/// A page that holds only the image `file`, from the folder it is in. Every byte of the name that Markdown or a URL
+/// could read as its own is encoded.
+fn image_page(file: &Path) -> String {
+    use std::fmt::Write;
+    let name = file.file_name().unwrap_or_default();
+    let mut url = String::new();
+    for &b in std::os::unix::ffi::OsStrExt::as_bytes(name) {
+        if b.is_ascii_alphanumeric() {
+            url.push(char::from(b));
+        } else {
+            let _ = write!(url, "%{b:02X}");
+        }
+    }
+    format!("![](./{url})\n")
 }
 
 fn code_page(file: &Path, text: &str) -> String {
@@ -279,7 +299,7 @@ fn snapper(engine: &Engine, scale: f64) -> impl FnMut(u32, u32) -> Option<Pixels
 struct Visit {
     file: PathBuf,
     stdin: bool,
-    code: bool,
+    kind: FileKind,
     name: String,
     app: App,
     place: Place,
@@ -344,7 +364,7 @@ pub struct Viewer {
     /// a resize, or a return from the editor. The next frame clears the screen in the theme color.
     needs_clear: bool,
     stdin: bool,
-    code: bool,
+    kind: FileKind,
     base: PathBuf,
     doc_px: u32,
     phase: u32,
@@ -579,7 +599,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         quit_armed: None,
         needs_clear: false,
         stdin,
-        code: false,
+        kind: FileKind::Markdown,
         base,
         doc_px: 0,
         phase: 0,
@@ -1105,6 +1125,10 @@ impl Viewer {
                 self.notify("Can't edit standard input");
                 false
             }
+            Action::Editor if self.is_picture() => {
+                self.notify("Can't edit an image");
+                false
+            }
             Action::Editor => {
                 self.edit();
                 false
@@ -1208,13 +1232,17 @@ impl Viewer {
                 self.step_file(true);
                 false
             }
+            Action::Copy if self.is_picture() => {
+                self.notify("Can't copy an image");
+                false
+            }
             Action::Copy => {
-                match read_page(&self.file, self.code) {
+                match read_page(&self.file, self.kind) {
                     Ok(bytes) => {
                         self.copy_text(&String::from_utf8_lossy(&bytes));
-                        self.notify(if self.code { "Copied the file" } else { "Copied the Markdown source" });
+                        self.notify(if self.kind == FileKind::Markdown { "Copied the Markdown source" } else { "Copied the file" });
                     }
-                    Err(why) if self.code => self.notify(&why),
+                    Err(why) if self.kind != FileKind::Markdown => self.notify(&why),
                     Err(_) => self.notify("Can't read the file"),
                 }
                 false
@@ -1694,9 +1722,9 @@ impl Viewer {
     }
 
     fn reload_if_changed(&mut self) {
-        let bytes = match read_page(&self.file, self.code) {
+        let bytes = match read_page(&self.file, self.kind) {
             Ok(bytes) => bytes,
-            Err(why) if self.code && self.file.is_file() => {
+            Err(why) if self.kind != FileKind::Markdown && self.file.is_file() => {
                 self.app.file_found();
                 self.notify(&why);
                 return;
@@ -1752,13 +1780,22 @@ impl Viewer {
 
     fn page_src(&self, bytes: &[u8]) -> String {
         let text = String::from_utf8_lossy(bytes);
-        if self.code { code_page(&self.file, &text) } else { text.into_owned() }
+        match self.kind {
+            FileKind::Markdown => text.into_owned(),
+            FileKind::Code => code_page(&self.file, &text),
+            FileKind::Image => image_page(&self.file),
+        }
+    }
+
+    /// Whether the page is an image with no text to copy or edit, as an SVG has.
+    fn is_picture(&self) -> bool {
+        self.kind == FileKind::Image && crate::render::media::looks_binary(&self.stamp)
     }
 
     fn rerender(&mut self, read: bool) {
-        let fresh = read.then(|| read_page(&self.file, self.code));
+        let fresh = read.then(|| read_page(&self.file, self.kind));
         let refused = match &fresh {
-            Some(Err(why)) if self.code && self.file.is_file() => Some(why.clone()),
+            Some(Err(why)) if self.kind != FileKind::Markdown && self.file.is_file() => Some(why.clone()),
             _ => None,
         };
         let bytes = fresh.and_then(Result::ok).unwrap_or_else(|| self.stamp.clone());
@@ -1890,7 +1927,14 @@ impl Viewer {
     }
 
     fn frame(&self, width: f64) -> Frame {
-        Frame { width, max_width: f64::from(config::get().max_width.px(self.cell_w)) / self.scale, scale: self.scale, wrap: self.app.wrap, gutter: self.app.gutter, line_shift: u32::from(self.code) }
+        Frame {
+            width,
+            max_width: f64::from(config::get().max_width.px(self.cell_w)) / self.scale,
+            scale: self.scale,
+            wrap: self.app.wrap,
+            gutter: self.app.gutter,
+            line_shift: u32::from(self.kind == FileKind::Code),
+        }
     }
 
     /// Takes the terminal's size and returns the TOC width and the page width in CSS pixels.
@@ -1912,7 +1956,7 @@ impl Viewer {
         if self.app.expanded || self.touched || self.theme_stale() || !self.loaded || self.engine.has_selection() {
             return false;
         }
-        if self.live() && read_page(&self.file, self.code).ok().is_none_or(|b| b != self.stamp) {
+        if self.live() && read_page(&self.file, self.kind).ok().is_none_or(|b| b != self.stamp) {
             return false;
         }
         let anchor = self.anchor();
@@ -2431,7 +2475,7 @@ impl Viewer {
         let target = if self.listing {
             self.picker.as_ref().and_then(|p| resume::path(&p.root)).filter(|p| p.is_dir())
         } else if self.opened {
-            let page = if self.code { self.history.iter().rev().find(|v| !v.code).map(|v| (&v.file, v.stdin)) } else { Some((&self.file, self.stdin)) };
+            let page = if self.kind == FileKind::Markdown { Some((&self.file, self.stdin)) } else { self.history.iter().rev().find(|v| v.kind == FileKind::Markdown).map(|v| (&v.file, v.stdin)) };
             page.filter(|&(_, stdin)| !stdin).and_then(|(file, _)| resume::path(file)).filter(|p| p.is_file())
         } else {
             None
@@ -2467,7 +2511,7 @@ impl Viewer {
 
     fn pick(&mut self, path: PathBuf) {
         match std::fs::read(&path) {
-            Ok(bytes) => self.open(path, bytes, None, false),
+            Ok(bytes) => self.open(path, bytes, None, FileKind::Markdown),
             Err(e) => {
                 if let Some(p) = self.picker.as_mut() {
                     p.note = Some(format!("Can't open {}: {}", path.display(), crate::error::io(&e)));
@@ -2477,24 +2521,25 @@ impl Viewer {
         }
     }
 
-    /// Follows a link to a local file: Markdown as a page, other text as code. Nothing local goes to the system's `open`.
+    /// Follows a link to a local file: Markdown as a page, an image as a picture, other text as code. Nothing local goes to the system's `open`.
     /// A link to the page shown jumps within it, as a `#` link does. Returns whether to show.
     fn follow(&mut self, url: &str) -> bool {
-        let (path, land, code) = match link::follow(url, &self.base) {
+        let (path, land, kind) = match link::follow(url, &self.base) {
             link::Follow::Refuse(why) => {
                 self.notify(&why);
                 return false;
             }
-            link::Follow::Show(path, heading) => (path, heading.map(Land::Heading), false),
-            link::Follow::Code(path, line) => (path, line.map(Land::Line), true),
+            link::Follow::Show(path, heading) => (path, heading.map(Land::Heading), FileKind::Markdown),
+            link::Follow::Code(path, line) => (path, line.map(Land::Line), FileKind::Code),
+            link::Follow::Image(path) => (path, None, FileKind::Image),
         };
-        if !self.stdin && self.code == code && std::fs::canonicalize(&self.file).is_ok_and(|f| f == path) {
+        if !self.stdin && self.kind == kind && std::fs::canonicalize(&self.file).is_ok_and(|f| f == path) {
             // At the heading or line, else the top, as opening the file would land.
             let y = land.and_then(|l| self.land_y(&l)).unwrap_or(0.0);
             return self.jump_to(self.row_of(y));
         }
-        match read_page(&path, code) {
-            Ok(bytes) => self.open(path, bytes, land, code),
+        match read_page(&path, kind) {
+            Ok(bytes) => self.open(path, bytes, land, kind),
             Err(why) => self.notify(&why),
         }
         false
@@ -2509,7 +2554,7 @@ impl Viewer {
 
     /// Shows `bytes`, read from `path`, at the top or at the heading with id `heading`. The file shown before goes on
     /// the Back history.
-    fn open(&mut self, path: PathBuf, bytes: Vec<u8>, land: Option<Land>, code: bool) {
+    fn open(&mut self, path: PathBuf, bytes: Vec<u8>, land: Option<Land>, kind: FileKind) {
         self.app.clear_forward();
         self.future.clear();
         let visit = self.leave(App::default());
@@ -2523,7 +2568,7 @@ impl Viewer {
         let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
         self.start_loader(&name);
         self.land_on = land;
-        self.switch(path, false, code, name, bytes, None);
+        self.switch(path, false, kind, name, bytes, None);
     }
 
     fn leave(&mut self, next: App) -> Visit {
@@ -2531,13 +2576,13 @@ impl Viewer {
         let mut app = self.replace_app(next);
         // Its timer runs on, so coming back would show it with none.
         app.clear_notice();
-        Visit { file: std::mem::take(&mut self.file), stdin: self.stdin, code: self.code, name: std::mem::take(&mut self.name), app, place }
+        Visit { file: std::mem::take(&mut self.file), stdin: self.stdin, kind: self.kind, name: std::mem::take(&mut self.name), app, place }
     }
 
     fn step_file(&mut self, forward: bool) {
         let (visits, list) = if forward { (&mut self.future, "Forward") } else { (&mut self.history, "Back") };
         let Some(v) = visits.pop() else { return };
-        let Ok(bytes) = read_page(&v.file, v.code) else {
+        let Ok(bytes) = read_page(&v.file, v.kind) else {
             // Drop it, so the next press reaches the files past it.
             self.mark_files();
             self.notify(&format!("Can't read {}, so it was removed from the {list} list", v.name));
@@ -2547,7 +2592,7 @@ impl Viewer {
         if forward { &mut self.history } else { &mut self.future }.push(left);
         self.mark_files();
         self.start_loader(&v.name);
-        self.switch(v.file, v.stdin, v.code, v.name, bytes, Some(v.place));
+        self.switch(v.file, v.stdin, v.kind, v.name, bytes, Some(v.place));
     }
 
     fn mark_files(&mut self) {
@@ -2567,9 +2612,9 @@ impl Viewer {
         self.loader = Some(l);
     }
 
-    fn switch(&mut self, file: PathBuf, stdin: bool, code: bool, name: String, bytes: Vec<u8>, at: Option<Place>) {
+    fn switch(&mut self, file: PathBuf, stdin: bool, kind: FileKind, name: String, bytes: Vec<u8>, at: Option<Place>) {
         self.base = crate::render::images::base_dir(&file, stdin);
-        (self.file, self.stdin, self.code, self.name) = (file, stdin, code, name);
+        (self.file, self.stdin, self.kind, self.name) = (file, stdin, kind, name);
         self.matches.clear();
         self.late = None;
         self.loaded = false;
@@ -2763,6 +2808,22 @@ mod tests {
         assert_eq!(no_graphics("iTerm2 3.5.14"), "mdd: iTerm2 3.5.14 can't show the page. mddog needs iTerm2 3.6.1 or later.");
         assert_eq!(no_graphics("XTerm(390)"), format!("mdd: this terminal can't show images so it can't show the page. mddog needs the Kitty graphics protocol: use {SUPPORTED}."));
         assert_eq!(no_graphics(""), no_graphics("XTerm(390)"));
+    }
+
+    #[test]
+    fn an_image_page_names_its_file_whatever_the_characters() {
+        let dir = std::env::temp_dir().join(format!("mddog-imgpage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["a.png", "a b](x).png", "50%25.png", "#gh-dark-mode-only.png", "é<i>*_?.png", "a\\b&amp;.png"] {
+            let file = dir.join(name);
+            std::fs::write(&file, "").unwrap();
+            let doc = crate::render::doc::parse(&image_page(&file));
+            let mut srcs = vec![];
+            crate::render::images::sources(&doc.blocks, &mut srcs);
+            let [src] = &srcs[..] else { panic!("{name}: {srcs:?}") };
+            assert_eq!(crate::render::media::confined_media(src, &dir), std::fs::canonicalize(&file).ok(), "{name}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

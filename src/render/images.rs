@@ -86,11 +86,28 @@ fn small(data: &[u8]) -> bool {
     r.format().is_none() || r.into_dimensions().is_ok_and(|(w, h)| w.max(h) <= CAPPED_SIDE && u64::from(w) * u64::from(h) * 4 <= CAPPED_BYTES)
 }
 
+fn is_svg(data: &[u8]) -> bool {
+    String::from_utf8_lossy(&data[..data.len().min(512)]).contains("<svg")
+}
+
+/// Whether a link to the file at `path` shows a picture, told from its first bytes. An SVG also needs the `.svg`
+/// name, since an HTML page can start with one.
+pub fn is_image(path: &Path) -> bool {
+    use std::io::Read;
+    // Opening a pipe would wait for a writer.
+    if !path.is_file() {
+        return false;
+    }
+    if path.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+        let mut head = Vec::new();
+        return std::fs::File::open(path).is_ok_and(|f| f.take(512).read_to_end(&mut head).is_ok()) && is_svg(&head);
+    }
+    image::ImageReader::open(path).and_then(image::ImageReader::with_guessed_format).is_ok_and(|r| r.into_dimensions().is_ok())
+}
+
 /// `capped` limits the decoded size, for a preview nobody asked to load.
 fn decoded(data: &[u8], capped: bool, dark: bool) -> Option<Decoded> {
-    let head = &data[..data.len().min(512)];
-    let is_svg = std::str::from_utf8(head).map(|s| s.contains("<svg")).unwrap_or(false) || String::from_utf8_lossy(head).contains("<svg");
-    if is_svg {
+    if is_svg(data) {
         if capped && data.len() > 1 << 20 {
             return None;
         }

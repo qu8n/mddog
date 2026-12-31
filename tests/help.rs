@@ -2411,6 +2411,51 @@ fn a_code_page_that_grows_past_the_limit_or_turns_binary_is_not_reloaded() {
     assert!(quit);
 }
 
+#[test]
+fn an_image_link_opens_the_image_and_back_returns() {
+    let dir = scratch("imagelink");
+    let trace = dir.join("trace.log");
+    let view = dir.join("view.png");
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join("a.md"), format!("[{}](my%20shot.png)\n", "link text ".repeat(30))).unwrap();
+    let paint = |rgb: [u8; 3]| {
+        image::RgbImage::from_pixel(200, 100, image::Rgb(rgb)).save(dir.join("new.png")).unwrap();
+        std::fs::rename(dir.join("new.png"), dir.join("my shot.png")).unwrap();
+    };
+    paint([255, 0, 0]);
+    let shows = |rgb: [u8; 3]| {
+        let end = Instant::now() + LIMIT;
+        while !image::open(&view).is_ok_and(|v| v.to_rgb8().pixels().filter(|p| p.0 == rgb).count() > 10_000) {
+            assert!(Instant::now() < end, "the view never showed {rgb:?}");
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    };
+    let env = [("MDDOG_TRACE", trace.to_str().unwrap()), ("MDDOG_DUMP_VIEW", view.to_str().unwrap()), ("XDG_CONFIG_HOME", dir.to_str().unwrap()), RETINA];
+    let Viewer { mut child, mut tty, out } = open(dir.join("a.md").to_str().unwrap(), 80, &env);
+    let shown = wait_for(&out, 0, b"a=p,");
+    tty.write_all(b"\x1b[<0;20;3M\x1b[<0;20;3m").unwrap();
+    let opened = wait_for(&out, shown, b" my shot.png ");
+    shows([255, 0, 0]);
+    std::thread::sleep(Duration::from_millis(500));
+    tty.write_all(b"c").unwrap();
+    let copy = wait_for(&out, opened, b"Can't copy an image");
+    tty.write_all(b"e").unwrap();
+    let edit = wait_for(&out, copy, b"Can't edit an image");
+    paint([0, 0, 255]);
+    wait_for(&out, edit, b"Reloaded");
+    shows([0, 0, 255]);
+    let loads = std::fs::read_to_string(&trace).unwrap().matches("page loaded").count();
+    tty.write_all(b"\x7f").unwrap();
+    wait_count(&trace, "page loaded", loads + 1);
+    let back = top_after(&trace, "page loaded");
+    tty.write_all(b"q").unwrap();
+    let quit = exits_within(&mut child, LIMIT);
+    let _ = child.kill();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(back.contains("link text"), "Backspace showed {back}");
+    assert_eq!(quit, Some(true));
+}
+
 fn extensions_config(dir: &std::path::Path) -> std::path::PathBuf {
     let cfg = dir.join("cfg");
     std::fs::create_dir_all(cfg.join("mddog")).unwrap();
