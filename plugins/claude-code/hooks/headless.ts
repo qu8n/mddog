@@ -1,4 +1,4 @@
-export const PROTOCOL = 2
+export const PROTOCOL = 3
 
 // A tile's picture: the sharp one at the top level, and on the desktop a small copy at 1x.
 export type Picture = { file: string; width?: number; height?: number; bytes?: number }
@@ -14,9 +14,12 @@ export type Out = {
   width: number
   rowHeight: number
   tiles: Drawn[]
+  at?: At
 }
+// The row counts from the page's top. Without one, `error` says why.
+export type At = { line: number; row?: number; error?: string }
 // One line mdd reads: the tiles to draw, by number, the most urgent first. Each line replaces the one before.
-export type Ask = { want: number[] }
+export type Ask = { want: number[]; line?: number }
 
 export const UPDATE_MDD = 'curl -fsSL https://mddog.dev/install.sh | sh'
 export const UPDATE_PLUGIN = 'claude plugin marketplace update mddog && claude plugin update mddog@mddog'

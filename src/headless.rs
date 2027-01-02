@@ -13,7 +13,7 @@ use crate::term;
 use crate::term::kitty;
 use crate::watch;
 
-const PROTOCOL: u32 = 2;
+const PROTOCOL: u32 = 3;
 const TILE_ROWS: u32 = 100;
 /// The desktop pane's cell in CSS px. register.tsx draws a column as `MDD_COLUMN_PX`, so the two change together.
 const PANE_CELL: (f64, f64) = (8.0, 16.0);
@@ -33,7 +33,7 @@ const WEBP_LOSSY_FROM: usize = 12_000;
 enum Event {
     /// The file or the config changed.
     Changed,
-    Want(Vec<u32>),
+    Ask(Ask),
     Drawn(u64, u64, Result<OutTile, String>),
     Closed,
 }
@@ -81,7 +81,7 @@ pub fn run(file: PathBuf, cols: u16, webp: bool) -> i32 {
         for line in std::io::stdin().lock().lines().map_while(Result::ok) {
             match serde_json::from_str::<Ask>(&line) {
                 Ok(a) => {
-                    let _ = asks.send(Event::Want(a.want));
+                    let _ = asks.send(Event::Ask(a));
                 }
                 Err(e) => eprintln!("mdd: can't read the request: {e}"),
             }
@@ -111,6 +111,8 @@ pub fn run(file: PathBuf, cols: u16, webp: bool) -> i32 {
         round: 0,
         rows: 0,
         stamp: None,
+        unreadable: None,
+        lines: Vec::new(),
         want: Vec::new(),
         queue: VecDeque::new(),
         asked: HashSet::new(),
@@ -158,6 +160,9 @@ struct Renderer {
     round: u64,
     rows: u32,
     stamp: Option<Vec<u8>>,
+    unreadable: Option<String>,
+    /// The lines to answer once the `held` page is out, since a row says nothing without its page.
+    lines: Vec<u64>,
     /// The client's last request: tiles by number, the most urgent first.
     want: Vec<u32>,
     queue: VecDeque<u32>,
@@ -204,10 +209,12 @@ impl Renderer {
             Ok(b) => b,
             Err(e) => {
                 eprintln!("mdd: {e}");
+                self.unreadable = Some(e);
                 crate::trace::mark("unreadable");
                 return;
             }
         };
+        self.unreadable = None;
         crate::trace::mark("read");
         if last.as_ref() != Some(&bytes) {
             self.rows = self.page.lay_out(&bytes, &self.file, self.cols, &self.page.shown);
@@ -229,8 +236,13 @@ impl Renderer {
         match e {
             Event::Changed => {}
             Event::Closed => self.open = false,
-            Event::Want(want) => {
-                self.want = want;
+            Event::Ask(ask) => {
+                self.want = ask.want;
+                if let Some(line) = ask.line {
+                    // An agent edits the file and points at once, before the watcher says so.
+                    self.refresh();
+                    self.lines.push(line);
+                }
                 self.enqueue();
                 self.release();
             }
@@ -240,7 +252,7 @@ impl Renderer {
                 if round == self.round {
                     match (tile, &mut self.held) {
                         (Ok(t), Some(held)) => held.push(t),
-                        (Ok(t), None) => self.print(vec![t]),
+                        (Ok(t), None) => self.print(vec![t], None),
                         (Err(e), _) => eprintln!("mdd: {e}"),
                     }
                 }
@@ -255,9 +267,31 @@ impl Renderer {
             && let Some(tiles) = self.held.take()
         {
             let before = std::mem::take(&mut self.shown);
-            self.print(tiles);
+            self.print(tiles, None);
             self.drop_unused(&before);
         }
+        if self.held.is_none() {
+            for line in std::mem::take(&mut self.lines) {
+                let at = self.find(line);
+                self.print(Vec::new(), Some(at));
+            }
+        }
+    }
+
+    fn find(&self, line: u64) -> At {
+        let count = self.stamp.as_deref().map_or(0, |src| crate::render::doc::count_lines(&String::from_utf8_lossy(src)));
+        let error = self.unreadable.clone().or_else(|| match line {
+            0 => Some("there is no line 0. Lines count from 1".into()),
+            _ if line > count as u64 => {
+                let name = self.file.file_name().unwrap_or_default().to_string_lossy();
+                Some(format!("{} has {count} {}", term::printable(&name), if count == 1 { "line" } else { "lines" }))
+            }
+            _ => None,
+        });
+        // A file of comments alone draws no line.
+        let y = self.page.engine.line_y(line as u32, false).unwrap_or(0.0);
+        let row = (y * self.page.scale / f64::from(self.page.cell.1)) as u32;
+        At { line, row: error.is_none().then_some(row), error }
     }
 
     fn draw_next(&mut self) {
@@ -287,11 +321,11 @@ impl Renderer {
         });
     }
 
-    fn print(&mut self, tiles: Vec<OutTile>) {
+    fn print(&mut self, tiles: Vec<OutTile>, at: Option<At>) {
         self.shown.extend(tiles.iter().flat_map(OutTile::files).map(Path::to_path_buf));
         let (w, h) = self.page.cell;
         let keep = kitty::storage_limit(term::herdr_by_env(), term::rex_by_env()) / kitty::TILE_BYTES;
-        let line = Out { protocol: PROTOCOL, keep, page: self.round, rows: self.rows, tile_rows: self.tile_rows(), width: self.cols * w, row_height: h, tiles };
+        let line = Out { protocol: PROTOCOL, keep, page: self.round, rows: self.rows, tile_rows: self.tile_rows(), width: self.cols * w, row_height: h, tiles, at };
         let mut out = std::io::stdout().lock();
         if writeln!(out, "{}", serde_json::to_string(&line).unwrap_or_default()).and_then(|()| out.flush()).is_err() {
             self.open = false;
@@ -304,6 +338,8 @@ impl Renderer {
 #[derive(serde::Deserialize)]
 struct Ask {
     want: Vec<u32>,
+    /// A source line to find, from 1. Each gets one `Out::at`, in order.
+    line: Option<u64>,
 }
 
 /// One line of standard output: the page, with the tiles drawn since the last line. The plugin's `register.tsx`
@@ -322,6 +358,18 @@ struct Out {
     width: u32,
     row_height: u32,
     tiles: Vec<OutTile>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    at: Option<At>,
+}
+
+/// Where a source line is, as rows from the page's top, or why it has no place.
+#[derive(serde::Serialize)]
+struct At {
+    line: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    row: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
 }
 
 #[derive(Clone, serde::Serialize)]

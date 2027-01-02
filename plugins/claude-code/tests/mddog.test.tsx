@@ -38,8 +38,8 @@ const line = ({ keep = 1000, tiles }: Page, drawn: number[], page = 1) =>
   } satisfies Out)}\n`
 
 // mdd as the plugin meets it: `answer` gives what each child prints at the start (no request) and for each request.
-function child(on: On, answer: (want: number[] | undefined, argv: string[]) => string | undefined, onOpen = () => {}) {
-  const log = { argv: [] as string[][], asked: [] as number[][], print: (_text: string) => {}, exit: () => {} }
+function child(on: On, answer: (want: number[] | undefined, argv: string[], line?: number) => string | undefined, onOpen = () => {}) {
+  const log = { argv: [] as string[][], asked: [] as number[][], lines: [] as number[], print: (_text: string) => {}, exit: () => {} }
   type Pipe = { argv: string[]; token?: Child; pieces: ChildPiece[]; wake?: () => void }
   const pipes: Pipe[] = []
   // The runtime makes the token after the open is answered, so a child gets its own at the first use.
@@ -66,9 +66,10 @@ function child(on: On, answer: (want: number[] | undefined, argv: string[]) => s
   })
   on('process.send', (_, e) => {
     const p = pipe(e)
-    const { want } = JSON.parse(e.text) as Ask
-    log.asked.push(want)
-    const text = answer(want, p.argv)
+    const { want, line } = JSON.parse(e.text) as Ask
+    if (line === undefined) log.asked.push(want)
+    else log.lines.push(line)
+    const text = answer(want, p.argv, line)
     if (text) say(p, { stream: 'stdout', text })
     return { value: undefined }
   })
@@ -115,6 +116,7 @@ test('/mddog shows the tiles mddog prints and tells the model the file', async (
   await clock.settle()
   const tile = await ui.find({ type: 'Image', key: 'tile-1' })
   expect(tile?.props.rows).toBe(7)
+  expect((await ui.find({ type: 'Box', key: 'row-1' }))?.props.height).toBe(7)
   expect(await ui.find({ type: 'Text', text: /To scroll|PgUp PgDn/ })).toBeFalsy()
   expect((await ui.find({ type: 'Text', text: /stopped/ }))?.text).toContain('Run /mddog again')
   await ui.unmount()
@@ -142,6 +144,7 @@ test('the model opens a file in the pane with the open tool', async ($, on) => {
   on('ui.open', () => ({ value: { isPlaced: true } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
   on('fs.exists', (_, e) => ({ value: e.path.endsWith('notes/plan.md') }))
+  on('session.cwd', () => ({ value: '/work' }))
   const { argv: spawned } = mdd(on, { tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] })
 
   await $.session.start({ cwd: '/work', surface: 'terminal', isInteractive: true })
@@ -157,6 +160,126 @@ test('the model opens a file in the pane with the open tool', async ($, on) => {
   expect(spawned[0]?.slice(-2)).toEqual(['40', 'notes/plan.md'])
   expect((await ui.find({ type: 'Image', key: 'tile-0' }))?.props.rows).toBe(12)
   await ui.unmount()
+})
+
+type Handler = (...args: unknown[]) => Promise<unknown>
+
+// The plugin over a stand-in for the engine, because the test kit can't answer a plugin's own $.ui.scroll.
+// `drawn` is the tree's height in rows at each scroll.
+function seat(surface: 'terminal' | 'desktop', page: Page, at: (line: number) => object | undefined, drawn: (scroll: number) => number, unreadable?: string) {
+  const handlers = new Map<string, Handler>()
+  register(((name: string, ...rest: unknown[]) => handlers.set(name, rest.at(-1) as Handler)) as unknown as On, {})
+  const log = { opens: 0, page: 1, lines: [] as number[], offsets: [] as number[], print: (_: string) => {} }
+  const props = { ...PANE.props, bodyColumns: surface === 'desktop' ? 80 : 40 }
+  const draw = () => void handlers.get('ui.render')?.($, { ...PANE, surface, props }, () => {})
+  const $ = {
+    session: { cwd: async () => '/work' },
+    fs: { exists: async () => true, read: async () => ({ base64: 'AAAA' }) },
+    clock: { sleep: async () => {}, after: () => ({ cancel: () => {} }) },
+    process: {
+      open: async () => {
+        log.opens++
+        const pieces = [unreadable ?? line(page, [])]
+        let wake = () => {}
+        log.print = text => (pieces.push(text), wake())
+        return { token: { pieces, wait: () => new Promise<void>(r => (wake = r)) } }
+      },
+      read: async ({ token }: { token: { pieces: string[]; wait: () => Promise<void> } }) => {
+        if (token.pieces.length === 0) await token.wait()
+        return { stream: unreadable ? 'stderr' : 'stdout', text: token.pieces.splice(0).join('') }
+      },
+      send: async (e: { text: string }) => {
+        const ask = JSON.parse(e.text) as Ask
+        if (ask.line === undefined) return log.print(line(page, ask.want, log.page))
+        log.lines.push(ask.line)
+        const answer = at(ask.line)
+        if (answer) log.print(`${JSON.stringify({ ...JSON.parse(line(page, [], log.page)), at: { line: ask.line, ...answer } })}\n`)
+      },
+      close: async () => {},
+    },
+    ui: {
+      open: async () => ({ isPlaced: true }),
+      invalidate: draw,
+      resolve: () => ({ Box: 'Box', Text: 'Text', Image: 'Image', Svg: 'Svg' }),
+      scroll: async () => {
+        const e = { component: 'Pane', requestId: 'mddog', offset: 0, by: 0, bodyRows: 20, contentRows: drawn(log.offsets.length), origin: { kind: 'plugin', name: 'mddog' } }
+        return handlers.get('ui.scroll')?.($, e, async (e: { offset: number }) => (log.offsets.push(e.offset), {}))
+      },
+    },
+  }
+  const open = async (path: string, line?: number) => {
+    const ran = (await handlers.get('tool.run')?.($, { tool: 'mcp__mddog__open', path, line })) as { result?: string; deny?: string } | undefined
+    return ran?.result ?? ran?.deny ?? ''
+  }
+  return { log, open, end: () => handlers.get('session.end')?.($, {}, () => {}) }
+}
+
+test('the open tool scrolls to a line, and keeps the mdd of a file that already shows', async () => {
+  const page = { tiles: [{ file: '/tmp/t/1-0.png', rows: 100 }, { file: '/tmp/t/1-1.png', rows: 57 }] }
+  const { log, open, end } = seat('terminal', page, n => (n > 57 ? { error: 'plan.md has 57 lines' } : { row: n * 2 }), () => 157)
+  expect(await open('notes/plan.md', 42)).toContain('scrolled to line 42')
+  expect(log).toMatchObject({ opens: 1, lines: [42], offsets: [84] })
+  // The same line again scrolls again: the user may have moved the pane since.
+  expect(await open('/work/./notes//plan.md', 42)).toContain('scrolled to line 42')
+  expect(await open('notes/plan.md')).not.toContain('scrolled')
+  const past = await open('./notes/plan.md', 58)
+  expect(past).toContain('mddog error')
+  expect(past).toContain('plan.md has 57 lines')
+  expect(log).toMatchObject({ opens: 1, lines: [42, 42, 58], offsets: [84, 84] })
+  expect(await open('other.md', 3)).toContain('scrolled to line 3')
+  expect(log).toMatchObject({ opens: 2, offsets: [84, 84, 6] })
+  await end()
+})
+
+test('the open tool says why a file shows no page, without waiting for one', async () => {
+  const { open, end } = seat('terminal', { tiles: [] }, () => undefined, () => 1, "mdd: can't read notes: it's a directory\n")
+  expect(await open('notes', 3)).toContain("can't read notes")
+  await end()
+})
+
+test('an error about the page before is asked again on the new one', async () => {
+  const page = { tiles: [{ file: '/tmp/t/1-0.png', rows: 100 }] }
+  const { log, open, end } = seat('terminal', page, n => {
+    if (log.lines.length > 1) return { row: n }
+    const { print } = log
+    log.print = text => print(text + line(page, [], (log.page = 2)))
+    return { error: 'plan.md has 4 lines' }
+  }, () => 100)
+  expect(await open('plan.md', 5)).toContain('scrolled to line 5')
+  expect(log.lines).toEqual([5, 5])
+  await end()
+})
+
+test('the open tool refuses a line that is not a whole number from 1', async () => {
+  const { log, open, end } = seat('terminal', { tiles: [{ file: '/tmp/t/1-0.png', rows: 9 }] }, () => ({ row: 0 }), () => 9)
+  for (const line of ['7', 1.5, 0, -1, NaN, null]) expect(await open('plan.md', line as number)).toContain('line must be')
+  expect(log.opens).toBe(0)
+  await end()
+})
+
+test('on the desktop a line lands in the rows the app drew, once their number holds', async () => {
+  // 200 mdd rows of 16 px are 3,200 px: 160 rows of 20 px. The app still reports the page before at first.
+  const tiles = Array.from({ length: 20 }, (_, i) => ({ file: `/tmp/t/1-${i}.webp`, rows: 10, width: 1392, height: 320, bytes: 3 }))
+  const { log, open, end } = seat('desktop', { tiles }, () => ({ row: 100 }), n => (n < 2 ? 80 : 160))
+  expect(await open('plan.md', 42)).toContain('scrolled to line 42')
+  expect(log.offsets[0]).toBe(40)
+  expect(log.offsets.at(-1)).toBe(80)
+  expect(log.lines).toEqual([42])
+  await end()
+})
+
+test('the open tool gives up on a line without an answer, and a newer call ends the one before', async () => {
+  const { log, open, end } = seat('terminal', { tiles: [{ file: '/tmp/t/1-0.png', rows: 100 }] }, n => (n === 1 ? undefined : { row: n }), () => 100)
+  expect(await open('plan.md', 1)).toContain('within 15 seconds')
+  expect(log.lines).toEqual([1])
+  await end()
+
+  const again = seat('terminal', { tiles: [{ file: '/tmp/t/1-0.png', rows: 100 }] }, n => ({ row: n }), () => 100)
+  const [first, second] = await Promise.all([again.open('plan.md', 5), again.open('plan.md', 6)])
+  expect(first).toContain('a newer request came first')
+  expect(second).toContain('scrolled to line 6')
+  expect(again.log.offsets).toEqual([6])
+  await again.end()
 })
 
 test('only the tiles nearest the view are mounted, so the images stay under the terminal storage limit', async ($, on) => {
@@ -235,6 +358,7 @@ test('the open tool says so when the pane waits undrawn on a narrow terminal', a
   on('tool.register', (_, e) => ({ value: { tool: `mcp__mddog__${e.name}` } }))
   on('ui.open', () => ({ value: { isPlaced: false, reason: 'unasked panes need 144 columns, the terminal has 100' } }))
   on('session.start', (_, e) => ({ cwd: e.cwd }))
+  on('session.cwd', () => ({ value: '/work' }))
   on('fs.exists', () => ({ value: true }))
   const { argv } = mdd(on, { tiles: [{ file: '/tmp/t/1-0.png', rows: 12 }] })
 

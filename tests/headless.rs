@@ -54,6 +54,16 @@ impl Headless {
         writeln!(self.child.stdin.as_mut().unwrap(), "{}", serde_json::json!({ "want": want })).unwrap();
     }
 
+    fn find(&mut self, want: &[u32], line: u64) -> Value {
+        writeln!(self.child.stdin.as_mut().unwrap(), "{}", serde_json::json!({ "want": want, "line": line })).unwrap();
+        loop {
+            let out = self.next();
+            if out.get("at").is_some() {
+                return out;
+            }
+        }
+    }
+
     /// The tiles asked for, once all of them came.
     fn draw(&mut self, want: &[u32]) -> Vec<Value> {
         self.ask(want);
@@ -124,6 +134,50 @@ fn a_change_brings_the_tiles_in_view_with_the_new_page() {
     // A shorter page has no tile 1.
     h.write("short\n");
     assert_eq!(numbers(h.next()["tiles"].as_array().unwrap()), [0]);
+}
+
+#[test]
+fn a_line_is_answered_with_its_row() {
+    let mut src = "text\n\n".repeat(100);
+    src += "```\none\ntwo\nthree\n```\n\nlast\n";
+    let mut h = Headless::start("line", &src, &["40"], |_, _| {});
+    let page = h.next();
+    let mut row = |line: u64| {
+        let out = h.find(&[], line);
+        assert_eq!((&out["page"], &out["at"]["line"]), (&page["page"], &line.into()));
+        out["at"]["row"].as_u64().unwrap_or_else(|| panic!("no row for line {line}: {out}"))
+    };
+    // Only the page's margin is above it.
+    assert!(row(1) < 4);
+    let (before, blank, after) = (row(99), row(100), row(101));
+    assert!(0 < before && before <= blank && blank <= after && before < after, "{before} {blank} {after}");
+    let code = [row(202), row(203), row(204), row(207)];
+    assert!(code.is_sorted_by(|a, b| a < b), "{code:?}");
+    assert!(code[3] < page["rows"].as_u64().unwrap());
+    assert_eq!(row(207), code[3]);
+}
+
+#[test]
+fn a_line_with_no_place_is_an_error() {
+    let mut h = Headless::start("noline", "one\n\nthree\n", &["40"], |_, _| {});
+    h.next();
+    assert_eq!(h.find(&[], 4)["at"], serde_json::json!({ "line": 4, "error": "doc.md has 3 lines" }));
+    let zero = h.find(&[], 0);
+    assert!(zero["at"]["error"].as_str().unwrap().contains("no line 0") && zero["at"].get("row").is_none(), "{zero}");
+    std::fs::remove_file(h.dir.join("doc.md")).unwrap();
+    let gone = h.find(&[], 1);
+    assert!(gone["at"]["error"].as_str().unwrap().contains("doc.md: "), "{gone}");
+}
+
+#[test]
+fn a_line_asked_for_right_after_an_edit_is_found_on_the_new_page() {
+    let mut h = Headless::start("editline", "one\n", &["40"], |_, _| {});
+    let first = h.next();
+    h.draw(&[0]);
+    h.write(&"line\n\n".repeat(100));
+    let out = h.find(&[0], 199);
+    assert!(out["page"].as_u64() > first["page"].as_u64() && out["rows"].as_u64() > first["rows"].as_u64());
+    assert!(out["at"]["row"].as_u64().unwrap() > 50, "{out}");
 }
 
 fn files(tiles: &[Value]) -> Vec<PathBuf> {
