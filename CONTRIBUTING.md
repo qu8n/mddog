@@ -57,7 +57,7 @@ The pty tests need the bigger `--shm-size`, and the render tests need the fonts.
 - A debug build checks itself: each time the viewer has nothing left to do, `src/viewer/view/check.rs` compares its state and the tiles on screen with a fresh drawing, and panics when they differ. So each pty test also looks for state that a change forgot to update. When you add state that has to agree with other state, add it there.
 - `tests/screen.rs` uses the viewer inside a model of the terminal. When you add a screen, a mode, or a key that moves the page, add a step to its walk.
 - Pty tests start `mdd` with the helpers in `tests/pty/`. Wait with `Keys::settle` or `until`, never with a sleep, because CI is slower than any sleep. A test also removes the files it makes.
-- A test that launches `mdd` sets `MDDOG_CACHE_DIR` to `$TMPDIR/mddog-test-cache`, so it leaves the real cache alone.
+- A test that launches `mdd` sets `MDDOG_CACHE_DIR` to `$TMPDIR/mddog-test-cache`, so it leaves the real cache alone. One that opens the viewer also sets `MDDOG_RUN_DIR`, so its viewers don't show in the user's `mdd --list`.
 - A pty test that clicks a given word or button sets `MDDOG_DISPLAY_SCALE=2`, since CI runners have a 1x screen. Other tests run at the screen's own scale, because a forced 2x changes how tiles line up.
 
 ## Reference tools
@@ -84,6 +84,7 @@ For a benchmark, alternate old and new builds, and report medians of 10 or more 
 | `MDDOG_DEBUG` | Print timing marks to stderr |
 | `MDDOG_DISPLAY_SCALE` | Pixels per CSS pixel in place of the screen's, for tests |
 | `MDDOG_CACHE_DIR=DIR` | Use `DIR` as the cache root |
+| `MDDOG_RUN_DIR=DIR` | Keep the sockets of open mdds in `DIR`, not `/tmp/mddog-<uid>` |
 | `MDDOG_BIN` | The binary that the plugin and `reference/e2e/` run |
 
 ## Versioning

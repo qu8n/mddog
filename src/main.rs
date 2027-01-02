@@ -23,10 +23,12 @@ Options
   -h, --help                show this help
   -V, --version             show the version
   +LINE                     open the file with this source line at the top
-  --listen SOCKET           take requests from other programs on this Unix socket
-  --remote SOCKET [+LINE] [file.md]
-                            scroll the mdd that listens there to a line, or open a file in it.
+  --remote [+LINE] [file.md]
+                            scroll an open mdd to a line, or open a file in it.
                             With neither, prints its file and the line at the top
+  --list                    list each open mdd by its number, file and line
+  --server NUMBER|SOCKET    the mdd that --remote asks, when several are open
+  --listen SOCKET           also take requests on a Unix socket of your choice
   --render out.png file.md  draw the page to a PNG. Prints its first row and the last --scroll.
                             Takes --cols N, --rows N, --scroll ROW, --theme dark|light
 
@@ -43,7 +45,8 @@ fn main() {
     let mut headless: Option<u16> = None;
     let mut webp = false;
     let mut render: Option<PathBuf> = None;
-    let (mut listen, mut remote, mut line): (Option<PathBuf>, Option<PathBuf>, Option<u32>) = (None, None, None);
+    let (mut remote, mut list) = (false, false);
+    let (mut listen, mut server, mut line): (Option<PathBuf>, Option<String>, Option<u32>) = (None, None, None);
     let (mut cols, mut rows, mut scroll, mut dark): (Option<u16>, Option<u16>, Option<u32>, Option<bool>) = (None, None, None, None);
     let cells = |name: &str, v: Option<String>| v.and_then(|n| n.parse().ok()).filter(|n: &u16| (1..=1000).contains(n)).unwrap_or_else(|| usage(&format!("{name} needs a number from 1 to 1000")));
     let mut args = std::env::args().skip(1);
@@ -58,9 +61,15 @@ fn main() {
                 Some(p) => render = Some(PathBuf::from(p)),
                 None => usage("--render needs a file to write"),
             },
-            "--listen" | "--remote" if options => match args.next().filter(|p| !p.is_empty()) {
-                Some(p) => *(if arg == "--listen" { &mut listen } else { &mut remote }) = Some(PathBuf::from(p)),
-                None => usage(&format!("{arg} needs the path of a socket")),
+            "--remote" if options => remote = true,
+            "--list" if options => list = true,
+            "--listen" if options => match args.next().filter(|p| !p.is_empty()) {
+                Some(p) => listen = Some(PathBuf::from(p)),
+                None => usage("--listen needs the path of a socket"),
+            },
+            "--server" if options => match args.next().filter(|p| !p.is_empty()) {
+                Some(p) => server = Some(p),
+                None => usage("--server needs a number from --list, or the path of a socket"),
             },
             "--cols" if options => cols = Some(cells("--cols", args.next())),
             "--rows" if options => rows = Some(cells("--rows", args.next())),
@@ -94,7 +103,7 @@ fn main() {
     }
     let joined = files.join(" ");
     let file = match &files[..] {
-        [] if remote.is_some() || stdin_is_tty() => String::new(),
+        [] if remote || list || stdin_is_tty() => String::new(),
         [] => "-".to_string(),
         [f] => f.clone(),
         _ if files.len() > 1 && Path::new(&joined).exists() => fail(&format!("got {} files, but \"{joined}\" is one file. Put quotes around a name that has spaces", files.len())),
@@ -107,14 +116,23 @@ fn main() {
         usage("--cols, --rows, --scroll and --theme need --render");
     }
     let draws = headless.is_some() || render.is_some();
-    if (listen.is_some() || remote.is_some()) && draws || listen.is_some() && remote.is_some() {
-        usage("--listen and --remote don't go together, nor with --headless or --render");
+    if [listen.is_some(), remote, list, draws].into_iter().filter(|on| *on).count() > 1 {
+        usage("--listen, --remote and --list don't go together, nor with --headless or --render");
     }
-    if let Some(socket) = remote {
+    if server.is_some() && !remote {
+        usage("--server needs --remote");
+    }
+    if list {
+        if !file.is_empty() || line.is_some() {
+            usage("--list takes no file or line");
+        }
+        std::process::exit(show_list());
+    }
+    if remote {
         if file == "-" {
             usage("--remote needs a file, not standard input");
         }
-        std::process::exit(ask(&socket, &file, line));
+        std::process::exit(ask(server, &file, line));
     }
     if let Some(n) = line {
         if draws {
@@ -149,8 +167,8 @@ fn main() {
         eprintln!("{}", fit(&why));
         std::process::exit(1);
     }
-    let serve = |view: &dyn Fn(Option<&remote_control::Socket>) -> i32| match listen.as_deref().map(remote_control::bind).transpose() {
-        Ok(socket) => view(socket.as_ref()),
+    let serve = |view: &dyn Fn(&[remote_control::Socket]) -> i32| match listen.as_deref().map(remote_control::bind).transpose() {
+        Ok(chosen) => view(&chosen.into_iter().chain(remote_control::bind_own()).collect::<Vec<_>>()),
         Err(e) => {
             complain(&e);
             1
@@ -159,27 +177,64 @@ fn main() {
     if file.is_empty() || (file != "-" && Path::new(&file).is_dir()) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let root = if file.is_empty() { viewer::picker::scope(&cwd, &cwd) } else { std::fs::canonicalize(&file).unwrap_or_else(|_| PathBuf::from(&file)) };
-        std::process::exit(serve(&|socket| view::browse(root.clone(), socket)));
+        std::process::exit(serve(&|sockets| view::browse(root.clone(), sockets)));
     }
     let code = if file == "-" {
         if stdin_is_tty() {
             eprintln!("{}", fit("mdd: reading Markdown from the keyboard. Type it, then press Ctrl-D to open it, or Ctrl-C to quit."));
         }
-        let path = stdin_copy().unwrap_or_else(|e| fail(&e));
-        let code = serve(&|socket| view::run(path.clone(), true, line, socket));
+        let path = stdin_copy(line).unwrap_or_else(|e| fail(&e));
+        let code = serve(&|sockets| view::run(path.clone(), true, line, sockets));
         let _ = std::fs::remove_file(path);
         code
     } else {
         check_file(Path::new(&file)).unwrap_or_else(|e| fail(&e));
-        serve(&|socket| view::run(PathBuf::from(&file), false, line, socket))
+        // A pipe can be read only once.
+        if line.is_some() && Path::new(&file).is_file() {
+            let bytes = std::fs::read(&file).unwrap_or_else(|e| fail(&format!("{file}: {}", mddog::error::io(&e))));
+            view::has_line(&file, &bytes, line).unwrap_or_else(|e| fail(&e));
+        }
+        serve(&|sockets| view::run(PathBuf::from(&file), false, line, sockets))
     };
     std::process::exit(code);
 }
 
-fn ask(socket: &Path, file: &str, line: Option<u32>) -> i32 {
+const NONE_OPEN: &str = "no mdd is open";
+
+fn show_list() -> i32 {
+    let open = remote_control::list();
+    if open.is_empty() {
+        complain(NONE_OPEN);
+        return 1;
+    }
+    for mdd in open {
+        println!("{mdd}");
+    }
+    0
+}
+
+fn ask(server: Option<String>, file: &str, line: Option<u32>) -> i32 {
     let file = (!file.is_empty()).then(|| std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file)));
+    let found = match server {
+        Some(s) => s.parse().map_or_else(|_| Some(PathBuf::from(&s)), remote_control::own_path).ok_or_else(Vec::new),
+        None => remote_control::pick(remote_control::list(), file.as_deref()).and_then(|mdd| remote_control::own_path(mdd.pid).ok_or_else(Vec::new)),
+    };
+    let socket = match found {
+        Ok(socket) => socket,
+        Err(choices) if choices.is_empty() => {
+            complain(NONE_OPEN);
+            return 1;
+        }
+        Err(choices) => {
+            complain("more than one mdd is open. Choose one with --server and its number:");
+            for mdd in choices {
+                eprintln!("{mdd}");
+            }
+            return 1;
+        }
+    };
     let report = file.is_none() && line.is_none();
-    match remote_control::ask(socket, remote_control::Request { line, file, ..Default::default() }) {
+    match remote_control::ask(&socket, remote_control::Request { line, file, ..Default::default() }) {
         Ok((file, line)) if report => println!("{}:{line}", term::printable(&file)),
         Ok(_) => {}
         Err(e) => {
@@ -194,7 +249,7 @@ fn stdin_is_tty() -> bool {
     std::io::stdin().is_terminal()
 }
 
-fn stdin_copy() -> Result<PathBuf, String> {
+fn stdin_copy(line: Option<u32>) -> Result<PathBuf, String> {
     let mut bytes = Vec::new();
     std::io::stdin().read_to_end(&mut bytes).map_err(|e| format!("can't read standard input: {}", mddog::error::io(&e)))?;
     if bytes.is_empty() {
@@ -203,6 +258,7 @@ fn stdin_copy() -> Result<PathBuf, String> {
     if mddog::render::media::looks_binary(&bytes) {
         return Err("standard input looks like a binary file, not Markdown".into());
     }
+    view::has_line("standard input", &bytes, line)?;
     let path = tmp::stdin_copy();
     tmp::write_private(&path, &bytes).map_err(|e| format!("can't save standard input to a temp file: {}", mddog::error::io(&e)))?;
     Ok(path)

@@ -266,6 +266,8 @@ pub fn start_sized(exe: &std::path::Path, args: &[&str], dir: Option<&std::path:
         .env_remove("TMUX")
         .env_remove("ZELLIJ")
         .env("MDDOG_CACHE_DIR", test_cache())
+        // Else the tests' viewers show in the user's own `mdd --list`.
+        .env("MDDOG_RUN_DIR", test_cache().join("run"))
         .env_remove("OSC7577_TOKEN")
         // Over SSH, `open_links = "auto"` leaves links to the terminal, so a test run over SSH sees what a local one does.
         .env_remove("SSH_CONNECTION")

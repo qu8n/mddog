@@ -1,6 +1,7 @@
-//! The Unix socket of `--listen`, and its client, `--remote`. Both send one JSON object per line.
+//! The Unix sockets of a running mdd, and their clients, `--remote` and `--list`. Both sides send one JSON object per
+//! line.
 use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
-use std::os::unix::fs::{FileTypeExt, MetadataExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Sender};
@@ -14,6 +15,8 @@ use crate::viewer::Event;
 
 /// How long a client waits. The viewer drops an older request, since its client gave up.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(5);
+/// Shorter, so that one stopped mdd doesn't hold up the list.
+const LIST_LIMIT: Duration = Duration::from_secs(1);
 const LINE_LIMIT: u64 = 64 << 10;
 /// The longest path that fits a socket address with its final NUL.
 const PATH_LIMIT: usize = if cfg!(target_os = "macos") { 103 } else { 107 };
@@ -114,10 +117,39 @@ fn bind_private(path: &Path) -> std::io::Result<UnixListener> {
     bound
 }
 
+/// A fixed folder, as tmux has, since programs of one user can have different `$TMPDIR`s.
+fn run_dir() -> PathBuf {
+    std::env::var_os("MDDOG_RUN_DIR").map_or_else(|| format!("/tmp/mddog-{}", crate::tmp::uid()).into(), PathBuf::from)
+}
+
+/// None when others can use the folder, since anyone can make one in /tmp under its name.
+pub fn private_dir() -> Option<PathBuf> {
+    let dir = run_dir();
+    std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && crate::tmp::mine(&m) && m.mode() & 0o077 == 0).then_some(dir)
+}
+
+pub fn own_path(pid: u32) -> Option<PathBuf> {
+    Some(private_dir()?.join(format!("{pid}.sock")))
+}
+
+pub fn owner(name: &str) -> Option<i32> {
+    name.strip_suffix(".sock")?.parse().ok()
+}
+
+/// None on a failure, since the page shows as well without.
+pub fn bind_own() -> Option<Socket> {
+    std::fs::DirBuilder::new().recursive(true).mode(0o700).create(run_dir()).ok()?;
+    bind(&own_path(std::process::id())?).ok()
+}
+
+pub fn serve(sockets: &[Socket], tx: &Sender<Event>) -> std::io::Result<()> {
+    let followers = Arc::new(Mutex::new(0));
+    sockets.iter().try_for_each(|s| s.serve(tx.clone(), followers.clone()))
+}
+
 impl Socket {
-    pub fn serve(&self, tx: Sender<Event>) -> std::io::Result<()> {
+    fn serve(&self, tx: Sender<Event>, followers: Arc<Mutex<usize>>) -> std::io::Result<()> {
         let listener = self.listener.try_clone()?;
-        let followers = Arc::new(Mutex::new(0));
         std::thread::spawn(move || {
             for conn in listener.incoming() {
                 let Ok(conn) = conn else {
@@ -189,19 +221,79 @@ fn send(to: &mut UnixStream, message: &impl Serialize) -> std::io::Result<()> {
     to.write_all(&line)
 }
 
+pub struct Mdd {
+    pub pid: u32,
+    /// Its file and top line, or why it has none.
+    shows: Result<(String, u32), String>,
+}
+
+impl std::fmt::Display for Mdd {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.shows {
+            Ok((file, line)) => write!(f, "{}  {}:{line}", self.pid, crate::term::printable(file)),
+            Err(why) => write!(f, "{}  ({})", self.pid, crate::term::printable(why)),
+        }
+    }
+}
+
+pub fn list() -> Vec<Mdd> {
+    let pids = private_dir().and_then(|d| std::fs::read_dir(d).ok()).into_iter().flatten().flatten().filter_map(|e| owner(e.file_name().to_str()?)?.try_into().ok());
+    let asked: Vec<_> = pids.map(|pid: u32| std::thread::spawn(move || Some(Mdd { pid, shows: whereabouts(&own_path(pid)?)? }))).collect();
+    let mut open: Vec<Mdd> = asked.into_iter().filter_map(|t| t.join().ok().flatten()).collect();
+    open.sort_by_key(|m| m.pid);
+    open
+}
+
+/// None when no mdd is there.
+fn whereabouts(path: &Path) -> Option<Result<(String, u32), String>> {
+    match talk(path, Request::default(), LIST_LIMIT) {
+        Ok(Reply::Shows { file, top }) => Some(Ok((file, top))),
+        Ok(Reply::Error { error }) => Some(Err(error)),
+        Err(Miss::Gone) => None,
+        Err(Miss::Silent | Miss::Failed(_)) => Some(Err("no answer".into())),
+    }
+}
+
+/// The one to ask for `file`, or the ones to choose from. Never guesses, since a request can replace the page that
+/// someone reads.
+pub fn pick(open: Vec<Mdd>, file: Option<&Path>) -> Result<Mdd, Vec<Mdd>> {
+    let real = file.and_then(|f| std::fs::canonicalize(f).ok());
+    let shows = |m: &Mdd| real.is_some() && m.shows.as_ref().is_ok_and(|(f, _)| std::fs::canonicalize(f).ok() == real);
+    let (mut showing, others): (Vec<Mdd>, Vec<Mdd>) = open.into_iter().partition(shows);
+    if showing.is_empty() {
+        showing = others;
+    }
+    if showing.len() == 1 { showing.pop().ok_or_else(Vec::new) } else { Err(showing) }
+}
+
 pub fn ask(path: &Path, req: Request) -> Result<(String, u32), String> {
     check_length(path)?;
+    let shown = path.display();
+    match talk(path, req, ANSWER_LIMIT) {
+        Ok(Reply::Shows { file, top }) => Ok((file, top)),
+        Ok(Reply::Error { error }) => Err(error),
+        Err(Miss::Gone) => Err(format!("nothing listens on {shown}")),
+        Err(Miss::Silent) => Err(format!("no answer from {shown}")),
+        Err(Miss::Failed(e)) => Err(format!("{shown}: {}", io(&e))),
+    }
+}
+
+enum Miss {
+    Gone,
+    Silent,
+    Failed(std::io::Error),
+}
+
+fn talk(path: &Path, req: Request, limit: Duration) -> Result<Reply, Miss> {
     let (tx, rx) = mpsc::channel();
     let to = path.to_path_buf();
     // In a thread, since a connect to a full backlog has no timeout of its own.
     std::thread::spawn(move || tx.send(exchange(&to, &req)));
-    let shown = path.display();
-    match rx.recv_timeout(ANSWER_LIMIT) {
-        Ok(Ok(Reply::Shows { file, top })) => Ok((file, top)),
-        Ok(Ok(Reply::Error { error })) => Err(error),
-        Ok(Err(e)) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Err(format!("nothing listens on {shown}")),
-        Ok(Err(e)) if !matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => Err(format!("{shown}: {}", io(&e))),
-        _ => Err(format!("no answer from {shown}")),
+    match rx.recv_timeout(limit) {
+        Ok(Ok(reply)) => Ok(reply),
+        Ok(Err(e)) if matches!(e.kind(), ErrorKind::NotFound | ErrorKind::ConnectionRefused) => Err(Miss::Gone),
+        Ok(Err(e)) if !matches!(e.kind(), ErrorKind::UnexpectedEof | ErrorKind::ConnectionReset | ErrorKind::BrokenPipe) => Err(Miss::Failed(e)),
+        _ => Err(Miss::Silent),
     }
 }
 

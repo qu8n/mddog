@@ -28,18 +28,26 @@ curl -sL https://example.com/README.md | mdd
 
 ## Scroll mddog from another program
 
-An editor, a script, or a coding agent can point an open mddog at a source line. Open the file with a socket path of your choice, then send requests to it:
+A script, a coding agent, or an editor can point an open mddog at a source line. With `mdd plan.md` open in one pane, run this in another:
 
 ```sh
-mdd --listen /tmp/plan.sock plan.md       # in one pane
-mdd --remote /tmp/plan.sock +42           # in another: scroll to line 42
-mdd --remote /tmp/plan.sock +7 notes.md   # open another file at line 7
-mdd --remote /tmp/plan.sock               # print the file and line on screen
+mdd --remote +42 plan.md  # scroll to line 42
+mdd --remote +7 notes.md  # open another file at line 7
+mdd --remote              # print the file and line on screen
 ```
 
-`--remote` prints nothing and exits with 0 once the page has moved. It exits with 1 and says why when it can't, for example when the file has fewer lines or no mddog listens. A file whose name doesn't end in `.md` or `.markdown` opens as source code, unless [`file_list.extensions`](/docs/config#file-list-extensions) has its extension. Press `Backspace` in mddog to go back to where you were. Only your user can connect to the socket.
+With several open, `--remote` asks the one that shows the file you name. If none shows it, or more than one does, it lists them and changes nothing. Choose one by its number, which `mdd --list` also prints:
 
-A program that sends many requests can write to the socket itself, one JSON object per line. Every field is optional, but `follow` needs `line`:
+```sh
+$ mdd --list
+4121  /home/you/plan.md:42
+4377  /home/you/notes.md:1
+$ mdd --remote --server 4377 +7
+```
+
+`--remote` prints nothing and exits with 0 once the page has moved. It exits with 1 and says why when it can't, for example when the file has fewer lines or no mddog is open. A file whose name doesn't end in `.md` or `.markdown` opens as source code, unless [`file_list.extensions`](/docs/config#file-list-extensions) has its extension. Press `Backspace` in mddog to go back to where you were. Only your user can send requests, and only on the same machine.
+
+A program that sends many requests, such as an editor, can write to a Unix socket itself. Give mddog the socket's path with `mdd --listen /tmp/plan.sock plan.md`, then write one JSON object per line. Every field is optional, but `follow` needs `line`:
 
 | Field | Description |
 |---|---|
@@ -78,9 +86,11 @@ You can also run `mdd -` with nothing piped in, type Markdown, then press `Ctrl-
 |---|---|
 | `-h`, `--help` | Show the help |
 | `-V`, `--version` | Show the version |
-| `+N` | Open the file at source line `N` |
-| `--listen SOCKET` | Take requests from other programs on this Unix socket |
-| `--remote SOCKET` | Send a line, a file, or both to the `mdd` that listens on this socket |
+| `+N` | Open the file at source line `N`, or exit with an error if it has fewer lines |
+| `--remote` | Send a line, a file, or both to an open `mdd` |
+| `--list` | List each open `mdd` by its number, file, and line |
+| `--server NUMBER` | The `mdd` that `--remote` asks. Takes a number from `--list`, or the path given to `--listen` |
+| `--listen SOCKET` | Also take requests on a Unix socket at this path |
 | `--` | Treat every argument after it as a file name |
 
 ## In the viewer

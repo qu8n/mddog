@@ -87,7 +87,7 @@ impl Walk {
     fn remote(&mut self, args: &[&str]) -> &mut Walk {
         self.log = format!("{} remote {args:?}", self.log);
         let from = self.traced().len();
-        let asked = std::process::Command::new(env!("CARGO_BIN_EXE_mdd")).current_dir(&self.dir).args(["--remote", "s"]).args(args).status().unwrap();
+        let asked = std::process::Command::new(env!("CARGO_BIN_EXE_mdd")).current_dir(&self.dir).args(["--remote", "--server", "s"]).args(args).status().unwrap();
         assert!(asked.success(), "after {}", self.log);
         self.rest(from, "mark remote request");
         self

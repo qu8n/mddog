@@ -1,7 +1,9 @@
 //! Removes what mddog runs left behind when they died without cleaning up, as a SIGKILL does: temp
-//! files and folders whose run is gone, and remote images past their lifetime.
+//! files, folders and sockets whose run is gone, and remote images past their lifetime.
 
+use std::fs::Metadata;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::time::SystemTime;
 
@@ -9,7 +11,10 @@ use std::time::SystemTime;
 pub fn spawn() {
     let _ = std::thread::Builder::new().name("sweep".into()).spawn(|| {
         crate::trace::mark("sweep started");
-        temp(&std::env::temp_dir());
+        leftovers(&std::env::temp_dir(), crate::tmp::owner, |_| true);
+        if let Some(dir) = crate::remote_control::private_dir() {
+            leftovers(&dir, crate::remote_control::owner, is_socket);
+        }
         crate::render::remote::prune_disk(SystemTime::now());
         crate::trace::mark("swept");
     });
@@ -40,16 +45,20 @@ fn part_owner(name: &str) -> Option<i32> {
     name.strip_prefix('.')?.strip_suffix(".part")?.rsplit_once(".mdd-")?.1.parse().ok()
 }
 
-fn remove(path: &Path, meta: &std::fs::Metadata) {
+fn remove(path: &Path, meta: &Metadata) {
     let _ = if meta.is_dir() { std::fs::remove_dir_all(path) } else { std::fs::remove_file(path) };
 }
 
-fn temp(dir: &Path) {
+fn is_socket(meta: &Metadata) -> bool {
+    meta.file_type().is_socket()
+}
+
+fn leftovers(dir: &Path, owner: fn(&str) -> Option<i32>, ours: fn(&Metadata) -> bool) {
     for e in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(crate::tmp::owner) else { continue };
+        let Some(pid) = e.file_name().to_str().and_then(owner) else { continue };
         let path = e.path();
         let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
-        if crate::tmp::mine(&meta) && dead(pid) {
+        if crate::tmp::mine(&meta) && ours(&meta) && dead(pid) {
             remove(&path, &meta);
         }
     }
@@ -90,7 +99,7 @@ mod tests {
             std::fs::write(f, b"x").unwrap();
         }
 
-        temp(&d);
+        leftovers(&d, crate::tmp::owner, |_| true);
 
         assert!(!tiles_gone.exists());
         for f in &files_gone {
@@ -99,6 +108,24 @@ mod tests {
         for kept in [&tiles_live, &stdin_live, &foreign] {
             assert!(kept.exists(), "{}", kept.display());
         }
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn removes_only_the_sockets_of_gone_runs() {
+        let d = dir("run");
+        let bind = |pid: i32| {
+            let path = d.join(format!("{pid}.sock"));
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+            path
+        };
+        let (gone, live) = (bind(gone_pid()), bind(std::process::id() as i32));
+        let (file, folder) = (d.join(format!("{}.sock", gone_pid())), d.join(format!("{}.sock", gone_pid())));
+        std::fs::write(&file, b"x").unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        leftovers(&d, crate::remote_control::owner, is_socket);
+        assert!(!gone.exists());
+        assert!(live.exists() && file.exists() && folder.exists());
         std::fs::remove_dir_all(&d).unwrap();
     }
 

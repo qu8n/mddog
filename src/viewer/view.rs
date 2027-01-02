@@ -251,7 +251,7 @@ fn read_page(file: &Path, code: bool) -> Result<Vec<u8>, String> {
     if code { link::read_code(file) } else { std::fs::read(file).map_err(|e| format!("Can't open {}: {}", file.display(), crate::error::io(&e))) }
 }
 
-fn has_line(name: &str, bytes: &[u8], line: Option<u32>) -> Result<(), String> {
+pub fn has_line(name: &str, bytes: &[u8], line: Option<u32>) -> Result<(), String> {
     let n = crate::render::doc::count_lines(&String::from_utf8_lossy(bytes));
     if line.is_some_and(|l| l as usize > n) { Err(format!("{name} has {n} {}", if n == 1 { "line" } else { "lines" })) } else { Ok(()) }
 }
@@ -417,8 +417,8 @@ pub struct Viewer {
     scheme_due: Option<Instant>,
 }
 
-pub fn run(file: PathBuf, stdin: bool, line: Option<u32>, socket: Option<&Socket>) -> i32 {
-    start(file, stdin, None, line, socket)
+pub fn run(file: PathBuf, stdin: bool, line: Option<u32>, sockets: &[Socket]) -> i32 {
+    start(file, stdin, None, line, sockets)
 }
 
 /// Whether input typed during the first render asks to quit, in either key encoding.
@@ -427,11 +427,11 @@ fn quits(input: &[u8]) -> bool {
 }
 
 /// Starts with the list of Markdown files under `root` instead of a file.
-pub fn browse(root: PathBuf, socket: Option<&Socket>) -> i32 {
-    start(PathBuf::new(), false, Some(root), None, socket)
+pub fn browse(root: PathBuf, sockets: &[Socket]) -> i32 {
+    start(PathBuf::new(), false, Some(root), None, sockets)
 }
 
-fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, socket: Option<&Socket>) -> i32 {
+fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, sockets: &[Socket]) -> i32 {
     let (tx, rx) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     // Whether a Ctrl-C came while the screen was ours. Checked at delivery, not when the thread
@@ -645,7 +645,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, s
         p.show();
         p.report();
         crate::sweep::spawn();
-        p.start_threads(leftover, socket);
+        p.start_threads(leftover, sockets);
         p.event_loop();
         p.shutdown();
         std::mem::forget(p);
@@ -691,7 +691,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, s
     } else if !p.stdin && !picker::listed(&p.file) {
         p.notify(&format!("Not a {} file, shown as Markdown", crate::config::get().file_list.names()));
     }
-    p.start_threads(leftover, socket);
+    p.start_threads(leftover, sockets);
     p.event_loop();
     p.shutdown();
     std::mem::forget(p);
@@ -699,13 +699,13 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, s
 }
 
 impl Viewer {
-    fn start_threads(&mut self, leftover: Vec<u8>, socket: Option<&Socket>) {
+    fn start_threads(&mut self, leftover: Vec<u8>, sockets: &[Socket]) {
         let tx = self.tx.clone();
         let paused = self.paused.clone();
         let fd = self.tty.fd;
         let first = leftover;
         std::thread::spawn(move || input_loop(fd, tx, paused, first));
-        if let Some(Err(e)) = socket.map(|s| s.serve(self.tx.clone())) {
+        if let Err(e) = crate::remote_control::serve(sockets, &self.tx) {
             self.notify(&format!("Can't take requests: {}", crate::error::io(&e)));
         }
         self.watch();

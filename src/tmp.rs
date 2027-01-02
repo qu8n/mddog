@@ -63,9 +63,13 @@ fn pid_nonce(s: &str) -> Option<i32> {
     (hex && !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())).then(|| n.parse().ok()).flatten()
 }
 
-pub fn mine(meta: &std::fs::Metadata) -> bool {
+pub fn uid() -> u32 {
     // SAFETY: getuid takes no arguments, cannot fail, and touches no memory.
-    meta.uid() == unsafe { libc::getuid() }
+    unsafe { libc::getuid() }
+}
+
+pub fn mine(meta: &std::fs::Metadata) -> bool {
+    meta.uid() == uid()
 }
 
 #[cfg(test)]

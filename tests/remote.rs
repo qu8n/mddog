@@ -1,4 +1,4 @@
-//! Scrolls a running `mdd` from outside: `+LINE`, `--listen` and `--remote`.
+//! Scrolls a running `mdd` from outside: `+LINE`, `--listen`, `--remote` and `--list`.
 #![allow(clippy::unwrap_used, reason = "a failed step should fail the test")]
 
 mod pty;
@@ -35,12 +35,25 @@ impl Dir {
     }
 
     fn mdd(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_mdd")).current_dir(&self.0).env_remove("TMUX").env_remove("ZELLIJ").env("TERM_PROGRAM", "herdr").args(args).stdin(Stdio::null()).output().unwrap()
+        self.mdd_reading(Stdio::null(), args)
+    }
+
+    fn mdd_reading(&self, stdin: Stdio, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_mdd"))
+            .current_dir(&self.0)
+            .env_remove("TMUX")
+            .env_remove("ZELLIJ")
+            .env("TERM_PROGRAM", "herdr")
+            .env("MDDOG_RUN_DIR", "run")
+            .args(args)
+            .stdin(stdin)
+            .output()
+            .unwrap()
     }
 
     fn open(&self, args: &[&str]) -> Viewer {
         let trace = self.at("trace.log");
-        start(args, Some(&self.0), 100, &[("MDDOG_TRACE", trace.as_str())], false)
+        start(args, Some(&self.0), 100, &[("MDDOG_TRACE", trace.as_str()), ("MDDOG_RUN_DIR", "run")], false)
     }
 
     fn listen(&self) -> Viewer {
@@ -50,17 +63,17 @@ impl Dir {
     }
 
     fn asks(&self, args: &[&str]) {
-        let out = self.mdd(&[&["--remote", "s"], args].concat());
+        let out = self.mdd(&[&["--remote", "--server", "s"], args].concat());
         assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref(), out.stdout.len()), (Some(0), "", 0), "{args:?}");
     }
 
     fn refuses(&self, args: &[&str], why: &str) {
-        let out = self.mdd(&[&["--remote", "s"], args].concat());
+        let out = self.mdd(&[&["--remote", "--server", "s"], args].concat());
         assert_eq!((out.status.code(), String::from_utf8(out.stderr).unwrap()), (Some(1), format!("mdd: {why}\n")), "{args:?}");
     }
 
     fn report(&self) -> String {
-        let out = self.mdd(&["--remote", "s"]);
+        let out = self.mdd(&["--remote", "--server", "s"]);
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8(out.stdout).unwrap().trim_end().to_string()
     }
@@ -68,6 +81,13 @@ impl Dir {
     fn shows(&self, name: &str, line: u32) {
         let report = self.report();
         assert_eq!(report.rsplit('/').next().unwrap(), format!("{name}:{line}"), "{report}");
+    }
+
+    /// Binds at a short path first, since a socket address may not hold the whole of `name`.
+    fn plant(&self, name: &str) -> UnixListener {
+        let listener = UnixListener::bind(self.0.join("p")).unwrap();
+        std::fs::rename(self.0.join("p"), self.0.join(name)).unwrap();
+        listener
     }
 
     fn connect(&self) -> Talk {
@@ -137,7 +157,7 @@ fn quits(mut v: Viewer) {
 fn a_line_on_the_command_line_opens_at_the_top_of_the_view() {
     let d = Dir::new("plus");
     // The end of the page stays at the bottom of the view, so the last line can't reach the top.
-    for (args, lines) in [(["+101", "a.md"], 101..=101), (["a.md", "+99999999999"], 220..=298), (["+1", "./a.md"], 1..=1)] {
+    for (args, lines) in [(["+101", "a.md"], 101..=101), (["a.md", "+299"], 220..=298), (["+1", "./a.md"], 1..=1)] {
         let v = d.open(&[&["--listen", "s"], &args[..]].concat());
         v.tty.settle();
         let top = d.connect().ask("{}")["top"].as_u64().unwrap();
@@ -148,7 +168,7 @@ fn a_line_on_the_command_line_opens_at_the_top_of_the_view() {
 }
 
 #[test]
-fn a_plus_without_a_file_to_view_is_refused() {
+fn a_plus_without_a_line_to_view_is_refused() {
     let d = Dir::new("usage");
     for (args, says) in [
         (&["+3"][..], "standard input is empty"),
@@ -157,12 +177,15 @@ fn a_plus_without_a_file_to_view_is_refused() {
         (&["+3", "--headless", "40", "a.md"], "+LINE doesn't go with --headless"),
         (&["./+3"], "no such file"),
         (&["--", "+3"], "no such file"),
+        (&["+300", "a.md"], "a.md has 299 lines"),
         (&["+3x"], "no such file"),
         (&["--listen"], "--listen needs the path of a socket"),
-        (&["--remote", ""], "--remote needs the path of a socket"),
-        (&["--remote", "s", "-"], "not standard input"),
-        (&["--remote", "s", "--listen", "s"], "don't go together"),
-        (&["--remote", "s", "--headless", "40", "a.md"], "don't go together"),
+        (&["--remote", "--server", ""], "--server needs a number"),
+        (&["--server", "7", "a.md"], "--server needs --remote"),
+        (&["--remote", "-"], "not standard input"),
+        (&["--remote", "--listen", "s"], "don't go together"),
+        (&["--remote", "--headless", "40", "a.md"], "don't go together"),
+        (&["--list", "a.md"], "--list takes no file"),
     ] {
         let out = d.mdd(args);
         let err = String::from_utf8(out.stderr).unwrap();
@@ -356,6 +379,8 @@ fn a_file_list_with_no_page_opens_the_file_it_is_asked_for() {
 #[test]
 fn standard_input_takes_a_line_and_requests() {
     let d = Dir::new("stdin");
+    let past = d.mdd_reading(std::fs::File::open(d.at("a.md")).unwrap().into(), &["+300"]);
+    assert_eq!((past.status.code(), String::from_utf8(past.stderr).unwrap().as_str()), (Some(2), "mdd: standard input has 299 lines\n"));
     let line = format!("{} --listen s +101 < a.md", env!("CARGO_BIN_EXE_mdd"));
     let trace = d.at("trace.log");
     let v = start_exe("/bin/sh".as_ref(), &["-c", &line], Some(&d.0), 100, (18, 38), &[("MDDOG_TRACE", &trace)], false);
@@ -708,4 +733,93 @@ fn the_editor_opens_at_the_line_jumped_to() {
         v.tty.settle();
     }
     quits(v);
+}
+
+/// Opens another mdd in `d`, with its own trace.
+fn beside(d: &Dir, file: &str) -> Viewer {
+    let trace = d.at(&format!("trace-{file}.log"));
+    let v = start(&[file], Some(&d.0), 100, &[("MDDOG_TRACE", &trace), ("MDDOG_RUN_DIR", "run")], false);
+    v.tty.settle();
+    v
+}
+
+#[test]
+fn an_mdd_without_a_socket_of_its_own_choice_takes_requests() {
+    let d = Dir::new("own");
+    let run = |args: &[&str]| {
+        let out = d.mdd(args);
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap() + &String::from_utf8(out.stderr).unwrap())
+    };
+    for args in [&["--list"][..], &["--remote"], &["--remote", "+1", "a.md"]] {
+        assert_eq!(run(args), (1, "mdd: no mdd is open\n".into()), "{args:?}");
+    }
+
+    let a = beside(&d, "a.md");
+    let (pid_a, at) = (a.child.id(), |name: &str| d.at(name));
+    assert_eq!(std::fs::metadata(d.0.join("run")).unwrap().permissions().mode() & 0o777, 0o700);
+    assert_eq!(run(&["--remote", "+101"]), (0, String::new()));
+    assert_eq!(run(&["--remote"]), (0, format!("{}:101\n", at("a.md"))));
+    assert_eq!(run(&["--list"]), (0, format!("{pid_a}  {}:101\n", at("a.md"))));
+
+    let b = beside(&d, "b.md");
+    let pid_b = b.child.id();
+    assert_eq!(run(&["--remote", "+51", "./a.md"]), (0, String::new()));
+    let mut both = [(pid_a, format!("{}:51", at("a.md"))), (pid_b, format!("{}:1", at("b.md")))];
+    both.sort();
+    let list: String = both.iter().map(|(pid, shows)| format!("{pid}  {shows}\n")).collect();
+    assert_eq!(run(&["--list"]), (0, list.clone()));
+    // No one of them shows it, so it takes no one's page.
+    d.write("c.md", "c");
+    for args in [&["--remote", "c.md"][..], &["--remote", "+3"], &["--remote"]] {
+        assert_eq!(run(args), (1, format!("mdd: more than one mdd is open. Choose one with --server and its number:\n{list}")), "{args:?}");
+    }
+    assert_eq!(run(&["--remote", "--server", &pid_b.to_string(), "c.md"]), (0, String::new()));
+    assert!(run(&["--list"]).1.contains(&format!("{pid_b}  {}:1\n", at("c.md"))));
+
+    quits(b);
+    assert_eq!(run(&["--remote", "b.md"]), (0, String::new()), "the only one open takes it");
+    assert_eq!(run(&["--remote"]), (0, format!("{}:1\n", at("b.md"))));
+    quits(a);
+    assert_eq!(std::fs::read_dir(d.0.join("run")).unwrap().count(), 0);
+}
+
+#[test]
+fn a_dead_or_stopped_mdd_does_not_hide_the_others() {
+    let d = Dir::new("dead");
+    let a = beside(&d, "a.md");
+    let gone = {
+        let mut child = Command::new("true").spawn().unwrap();
+        child.wait().unwrap();
+        child.id()
+    };
+    drop(d.plant(&format!("run/{gone}.sock")));
+    let list = |want: &[String]| {
+        let out = String::from_utf8(d.mdd(&["--list"]).stdout).unwrap();
+        assert_eq!(out.lines().count(), want.len(), "{out}");
+        assert!(want.iter().all(|w| out.contains(w)), "{out}");
+    };
+    let line = format!("{}  {}:1", a.child.id(), d.at("a.md"));
+    list(std::slice::from_ref(&line));
+    let _stopped = d.plant("run/1.sock");
+    list(&[line, "1  (no answer)".into()]);
+    // The next mdd to start clears away what a dead one left.
+    let b = beside(&d, "b.md");
+    until("a dead mdd's socket stays", || !d.0.join(format!("run/{gone}.sock")).exists());
+    quits(a);
+    quits(b);
+}
+
+#[test]
+fn a_run_folder_others_can_open_is_left_alone() {
+    let d = Dir::new("open");
+    std::fs::create_dir(d.0.join("run")).unwrap();
+    std::fs::set_permissions(d.0.join("run"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    let v = beside(&d, "a.md");
+    assert_eq!(std::fs::read_dir(d.0.join("run")).unwrap().count(), 0);
+    quits(v);
+    let _planted = d.plant("run/1.sock");
+    for args in [&["--list"][..], &["--remote", "a.md"], &["--remote", "--server", "1", "a.md"]] {
+        let out = d.mdd(args);
+        assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(1), "mdd: no mdd is open\n"), "{args:?}");
+    }
 }
