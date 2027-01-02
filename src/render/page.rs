@@ -1,7 +1,7 @@
 //! The laid-out page: a display list in device pixels plus the data the viewer needs.
 use crate::render::text::FontKey;
 use crate::render::theme::Rgb;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 /// Premultiplied RGBA pixels.
@@ -13,6 +13,9 @@ pub struct Bitmap {
 
 /// A text item's `tx` when it is not part of the page's text, such as a list marker: search and selection skip it.
 pub const NO_TEXT: usize = usize::MAX;
+
+/// Holds a picture's place in the page's text, so a selection can take it.
+pub const PICTURE: char = '\u{fffc}';
 
 pub enum Kind {
     /// `fill` is 0xAARRGGBB.
@@ -30,7 +33,10 @@ pub enum Kind {
         asc: f32,
         tx: usize,
     },
-    Img(Rc<Bitmap>),
+    Img {
+        b: Rc<Bitmap>,
+        tx: usize,
+    },
     /// Open or closed polyline / polygon in item-relative coordinates.
     Poly {
         pts: Vec<(f32, f32)>,
@@ -178,6 +184,8 @@ pub struct SrcBlock {
 #[derive(Clone, Copy)]
 pub struct SourceRow {
     pub line: u32,
+    /// Where its text starts in `Page::text`.
+    pub tx: usize,
     pub top: f32,
     pub baseline: f32,
 }
@@ -189,6 +197,8 @@ pub struct Page {
     pub h: f32,
     pub items: Vec<Item>,
     pub text: Vec<char>,
+    /// What a quote of each picture says, by its place in `text`.
+    pub pictures: BTreeMap<usize, Rc<str>>,
     pub urls: Vec<String>,
     pub links: Vec<LinkRect>,
     pub anchors: HashMap<String, f32>,
@@ -202,10 +212,43 @@ pub struct Page {
     /// Pending remote images: layout asks, the viewer fetches.
     pub wanted: Vec<String>,
     pub numbers: Vec<SourceRow>,
+    pub left: f32,
 }
 
 impl Page {
+    /// The text of `a..b` without its pictures.
     pub fn text_str(&self, a: usize, b: usize) -> String {
-        self.text[a.min(self.text.len())..b.min(self.text.len())].iter().collect()
+        let b = b.min(self.text.len());
+        let mut out = String::with_capacity(b.saturating_sub(a));
+        let mut from = a.min(b);
+        for &at in self.pictures.range(from..b).map(|p| p.0) {
+            out.extend(&self.text[from..at]);
+            from = at + 1;
+            // A picture alone in its line leaves no line, and one between words leaves one space. A table's tabs stay.
+            match (out.chars().next_back(), self.text.get(from).filter(|_| from < b)) {
+                (None | Some('\n'), Some(' ' | '\n')) | (Some(' ' | '\t'), Some(' ')) => from += 1,
+                (Some(' '), Some('\n') | None) => drop(out.pop()),
+                _ => {}
+            }
+        }
+        out.extend(&self.text[from.min(b)..b]);
+        out
+    }
+
+    /// The text of `a..b`, with each picture as its name, in brackets when it's among other text.
+    pub fn quote(&self, a: usize, b: usize) -> String {
+        let b = b.min(self.text.len());
+        let mut shown = (a..b).filter(|&i| !self.text[i].is_whitespace());
+        if let (Some(name), None) = (shown.next().and_then(|i| self.pictures.get(&i)), shown.next()) {
+            return name.to_string();
+        }
+        let text = self.text.iter().enumerate().take(b).skip(a);
+        text.fold(String::new(), |mut out, (i, c)| {
+            match self.pictures.get(&i) {
+                Some(p) => out.push_str(&format!("[{p}]")),
+                None => out.push(*c),
+            }
+            out
+        })
     }
 }

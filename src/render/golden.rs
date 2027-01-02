@@ -55,7 +55,7 @@ fn look(k: &Kind) -> String {
             let mark = if *tx == NO_TEXT { " unsearched" } else { "" };
             format!("text {s:?} {:.2}px style {:x} track {} {color:06x}{}{}{mark}", f.px(), f.style, f.track, line(under, " under"), line(strike, " strike"))
         }
-        Kind::Img(b) => {
+        Kind::Img { b, .. } => {
             let middle = (b.h / 2 * b.w + b.w / 2) as usize * 4;
             format!("img {}x{} {:02x?}", b.w, b.h, &b.px[middle..middle + 4])
         }

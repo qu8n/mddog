@@ -5,11 +5,14 @@ use std::collections::{HashMap, HashSet};
 use std::ops::DerefMut;
 use std::path::Path;
 
+use unicode_segmentation::UnicodeSegmentation;
+
+pub use crate::motion::Motion;
 use crate::render::bidi;
 use crate::render::doc::{self, Doc};
 use crate::render::images::Images;
 use crate::render::layout::{self, Opts, place_bar};
-use crate::render::page::{BtnKind, HScroll, Kind, NO_TEXT, Page};
+use crate::render::page::{BtnKind, HScroll, Kind, NO_TEXT, PICTURE, Page};
 use crate::render::raster::{self, Ctx, Expanded, Label, Overlay};
 use crate::render::svg::render_view;
 use crate::render::text::Fonts;
@@ -81,7 +84,33 @@ pub enum Select {
     /// From the anchor point to the focus point.
     Range(f64, f64, f64, f64),
     Word(f64, f64),
+    /// The first row that starts at or below a height.
+    RowBelow(f64),
+    NextRow,
+    PrevRow,
+    WholeRows,
+    /// The first character at or below a height, as a cursor.
+    Cursor(f64),
+    CursorWord,
+    Move(Motion),
+    Extend(Motion),
+    SwapEnds,
+    Match,
+    Noted(usize),
+    /// Moves the end that moved last. Past one row, the other end moves, as in an editor.
+    ExtendDown,
+    ExtendUp,
     Clear,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Noted {
+    /// The first and last source line, from 1.
+    pub lines: (u32, u32),
+    /// The text on the page, and how far into its lines it starts.
+    pub text: String,
+    pub at: usize,
+    pub gone: bool,
 }
 
 /// RGBA pixels of part of the page, in a buffer the caller chose.
@@ -114,6 +143,14 @@ struct State {
     runs: Vec<(usize, usize, u32)>,
     ov: Overlay,
     sel: Option<(usize, usize)>,
+    sel_up: bool,
+    /// The search match the selection started from, which stays in it whole.
+    kept: Option<(usize, usize)>,
+    /// The x that `Up` and `Down` aim for, so a short line doesn't pull them left.
+    aim: Option<f32>,
+    noted: Vec<Noted>,
+    /// Where the layout has each of `noted`, if it shows it.
+    noted_at: Vec<Option<(usize, usize)>>,
     matches: Vec<(usize, usize)>,
     cur: Option<usize>,
     held: Option<usize>,
@@ -155,6 +192,11 @@ impl Engine {
             runs: vec![],
             ov: Overlay::default(),
             sel: None,
+            sel_up: false,
+            kept: None,
+            aim: None,
+            noted: vec![],
+            noted_at: vec![],
             matches: vec![],
             cur: None,
             held: None,
@@ -256,6 +298,7 @@ impl Engine {
             st.matches.clear();
             st.cur = None;
         }
+        find_noted(st);
     }
 
     /// Waits up to `timeout` for the remote images, then lays out again if any arrived.
@@ -327,14 +370,14 @@ impl Engine {
         [f64::from(r.0) / s, f64::from(r.1) / s, f64::from(r.2) / s, f64::from(r.3) / s]
     }
 
-    fn rects_of(&self, st: &mut State, a: usize, b: usize) -> Vec<Rect> {
-        match_rects(st, a, b).into_iter().map(|r| self.css((r.0 + dx(st, r.4), r.1, r.2, r.3))).collect()
+    fn rects_of(&self, st: &mut State, a: usize, b: usize, pictures: bool) -> Vec<Rect> {
+        match_rects(st, a, b, pictures).into_iter().map(|r| self.css((r.0 + dx(st, r.4), r.1, r.2, r.3))).collect()
     }
 
     fn sel_rects(&self) -> Vec<Rect> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        st.sel.map(|(a, b)| self.rects_of(st, a, b)).unwrap_or_default()
+        st.sel.map(|(a, b)| self.rects_of(st, a, b, true)).unwrap_or_default()
     }
 
     /// Shows diagram `i` over the view from CSS `top`, `height` tall, drawn again to fill it as GitHub's
@@ -375,8 +418,9 @@ impl Engine {
             None => (d.rect, d.bmp.clone()),
         };
         let it = &mut st.page.items[d.item];
+        let tx = if let Kind::Img { tx, .. } = it.k { tx } else { NO_TEXT };
         (it.x, it.y, it.w, it.h) = rect;
-        it.k = Kind::Img(bmp);
+        it.k = Kind::Img { b: bmp, tx };
         place_bar(&mut st.page, i, view.map(|v| (v.z, max)));
         Some(self.css(frame))
     }
@@ -491,7 +535,7 @@ impl Engine {
         self.find(q, keep);
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        st.matches.clone().into_iter().map(|(a, b)| self.rects_of(st, a, b)).collect()
+        st.matches.clone().into_iter().map(|(a, b)| self.rects_of(st, a, b, false)).collect()
     }
 
     /// Returns each match's top and height.
@@ -507,10 +551,10 @@ impl Engine {
     pub fn search_current(&self, i: usize) -> Vec<Rect> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        let mut out = st.cur.and_then(|c| st.matches.get(c).copied()).map(|(a, b)| self.rects_of(st, a, b)).unwrap_or_default();
+        let mut out = st.cur.and_then(|c| st.matches.get(c).copied()).map(|(a, b)| self.rects_of(st, a, b, false)).unwrap_or_default();
         st.cur = Some(i);
         out.extend(self.reveal(st, i));
-        out.extend(st.cur.and_then(|c| st.matches.get(c).copied()).map(|(a, b)| self.rects_of(st, a, b)).unwrap_or_default());
+        out.extend(st.cur.and_then(|c| st.matches.get(c).copied()).map(|(a, b)| self.rects_of(st, a, b, false)).unwrap_or_default());
         out
     }
 
@@ -518,7 +562,11 @@ impl Engine {
     /// when it moved.
     fn reveal(&self, st: &mut State, i: usize) -> Option<Rect> {
         let (a, b) = st.matches.get(i).copied()?;
-        let r = match_rects(st, a, b).into_iter().next()?;
+        self.show_across(st, a, b)
+    }
+
+    fn show_across(&self, st: &mut State, a: usize, b: usize) -> Option<Rect> {
+        let r = match_rects(st, a, b, false).into_iter().next()?;
         let k = usize::from(r.4).checked_sub(1)?;
         let (hs, off) = (&st.page.hscroll[k], st.ov.hoff[k]);
         let pad = 16.0 * self.scale() as f32;
@@ -526,7 +574,8 @@ impl Engine {
         let want = if x0 < off {
             x0 - pad
         } else if x1 > off + hs.w {
-            x1 - hs.w + pad
+            // Text wider than the block shows from its start.
+            (x1 - hs.w + pad).min(x0 - pad)
         } else {
             return None;
         };
@@ -656,25 +705,174 @@ impl Engine {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
         let old = st.sel;
+        let mut up = false;
         st.sel = match sel {
             Select::Range(ax, ay, fx, fy) => {
                 let (p, q) = (hit_char(st, self.px(ax), self.px(ay)), hit_char(st, self.px(fx), self.px(fy)));
                 p.zip(q).map(|(p, q)| dragged(&p, &q))
             }
             Select::Word(x, y) => hit_char(st, self.px(x), self.px(y)).map(|h| word_at(&st.page.text, h.at)),
+            Select::RowBelow(y) => {
+                let (y, page) = (self.px(y), &st.page);
+                page.numbers.iter().filter(|n| n.top >= y).chain(page.numbers.iter().rev()).find_map(|n| row_at(page, n.tx))
+            }
+            Select::NextRow => old.map(|s| next_row(&st.page, s.1).or_else(|| row_at(&st.page, s.1.saturating_sub(1))).unwrap_or(s)),
+            Select::PrevRow => old.map(|s| prev_row(&st.page, s.0).or_else(|| row_at(&st.page, s.0)).unwrap_or(s)),
+            Select::ExtendDown | Select::ExtendUp => old.map(|(a, b)| {
+                let (page, down) = (&st.page, matches!(sel, Select::ExtendDown));
+                let (first, last) = (row_at(page, a), row_at(page, b.saturating_sub(1)));
+                if first == last {
+                    st.sel_up = !down;
+                }
+                match (st.sel_up, down) {
+                    (false, true) => (a, next_row(page, b).map_or(b, |r| r.1)),
+                    (true, false) => (prev_row(page, a).map_or(a, |r| r.0), b),
+                    (false, false) => last.and_then(|r| trimmed(&page.text, a, r.0)).unwrap_or((a, b)),
+                    (true, true) => first.and_then(|r| trimmed(&page.text, r.1, b)).unwrap_or((a, b)),
+                }
+            }),
+            Select::WholeRows => old.map(|(a, b)| (row_at(&st.page, a).map_or(a, |r| r.0), row_at(&st.page, b.saturating_sub(1)).map_or(b, |r| r.1))),
+            Select::Cursor(y) => {
+                let y = self.px(y);
+                let below = st.runs.iter().filter(|r| st.page.items[r.2 as usize].y >= y).map(|r| r.0).min();
+                below.and_then(|i| next_char(st, i)).or_else(|| prev_char(st, st.page.text.len())).map(|i| cluster(st, i))
+            }
+            Select::CursorWord => old.map(|(a, _)| word_at(&st.page.text, a)),
+            Select::Move(m) => old.map(|(a, b)| {
+                let at = if st.sel_up { a } else { b.saturating_sub(1) };
+                let to = step(st, at, m).unwrap_or(at);
+                cluster(st, to)
+            }),
+            Select::Extend(m) => old.and_then(|(a, b)| trimmed(&st.page.text, a, b)).map(|(a, b)| {
+                // With only the match selected, neither end has moved yet, so the key picks the one that does.
+                let from_start = if st.kept == Some((a, b)) { m.is_back() } else { st.sel_up };
+                let (fixed, at) = if from_start { (b - 1, a) } else { (a, b - 1) };
+                let to = extended(st, fixed, at, m).unwrap_or(at);
+                up = to < fixed;
+                let (from, end) = st.kept.unwrap_or((fixed, fixed + 1));
+                (cluster(st, to.min(fixed).min(from)).0, cluster(st, to.max(fixed).max(end - 1)).1)
+            }),
+            Select::SwapEnds => {
+                up = !st.sel_up;
+                old
+            }
+            Select::Match => st.cur.and_then(|c| st.matches.get(c).copied()),
+            Select::Noted(i) => st.noted_at.get(i).copied().flatten(),
             Select::Clear => None,
+        };
+        if !matches!(sel, Select::ExtendDown | Select::ExtendUp) {
+            st.sel_up = up;
+        }
+        st.kept = match sel {
+            Select::Match => st.sel.and_then(|(a, b)| trimmed(&st.page.text, a, b)),
+            Select::Extend(_) | Select::SwapEnds | Select::ExtendDown | Select::ExtendUp => st.kept.filter(|k| st.sel.is_some_and(|(a, b)| a <= k.0 && k.1 <= b)),
+            _ => None,
+        };
+        if !matches!(sel, Select::Move(Motion::Up | Motion::Down) | Select::Extend(Motion::Up | Motion::Down)) {
+            st.aim = None;
+        }
+        let moved = match (sel, st.sel) {
+            (Select::Move(_) | Select::Extend(_) | Select::Match, Some((a, b))) if a < b => {
+                let at = if st.sel_up { a } else { b - 1 };
+                self.show_across(st, at, at + 1)
+            }
+            (Select::Noted(_), Some((a, b))) => self.show_across(st, a, b),
+            _ => None,
         };
         let changed = match (old, st.sel) {
             (Some((a, b)), Some((c, d))) if a.max(c) < b.min(d) => vec![(a.min(c), a.max(c)), (b.min(d), b.max(d))],
             (old, new) => old.into_iter().chain(new).collect(),
         };
         let w = st.page.w;
-        changed.into_iter().filter(|(a, b)| a < b).filter_map(|(a, b)| extent(st, a, b)).map(|(top, bottom)| self.css((0.0, top, w, bottom - top))).collect()
+        changed.into_iter().filter(|(a, b)| a < b).filter_map(|(a, b)| extent(st, a, b)).map(|(top, bottom)| self.css((0.0, top, w, bottom - top))).chain(moved).collect()
     }
 
     pub fn selection_text(&self) -> String {
         let st = self.st.borrow();
         st.sel.map(|(a, b)| st.page.text_str(a, b)).unwrap_or_default()
+    }
+
+    /// The selected text for a quote, which names the pictures in it.
+    pub fn selection_quote(&self) -> String {
+        let st = self.st.borrow();
+        st.sel.map(|(a, b)| st.page.quote(a, b)).unwrap_or_default()
+    }
+
+    pub fn selects_up(&self) -> bool {
+        self.st.borrow().sel_up
+    }
+
+    /// The first and last source line of the rows the selection touches, from 1.
+    pub fn selection_lines(&self) -> Option<(u32, u32)> {
+        let st = self.st.borrow();
+        let page = &st.page;
+        let (a, b) = st.sel.and_then(|(a, b)| trimmed(&page.text, a, b))?;
+        let shift = self.frame.get().line_shift;
+        let shown = |line: u32| line.saturating_sub(shift).max(1);
+        let block = |at: usize| page.blocks.iter().find(|k| k.tx.0 <= at && at < k.tx.1).map(|k| (shown(k.start), shown(k.end)));
+        // A block with no row of its own, such as raw HTML, would take the row above it.
+        let row = |at: usize| {
+            let line = page.numbers[..page.numbers.partition_point(|n| n.tx <= at)].last()?.line;
+            block(at).is_none_or(|(start, _)| line >= start).then_some(line)
+        };
+        let first = row(a).or_else(|| block(a).map(|k| k.0))?;
+        let end = |line: u32| st.doc.as_ref().and_then(|d| d.row_ends.get(&(line + shift))).map_or(line, |&end| shown(end).max(line));
+        let last = row(b - 1).map(end).or_else(|| block(b - 1).map(|k| k.1))?;
+        // Footnotes stand in the order they are cited, so a later one can come from an earlier line.
+        Some((first.min(last), last.max(first)))
+    }
+
+    pub fn selected(&self) -> Option<Noted> {
+        let lines = self.selection_lines()?;
+        let st = self.st.borrow();
+        let (a, b) = st.sel.and_then(|(a, b)| trimmed(&st.page.text, a, b))?;
+        let from = rows_span(&st.page, lines).map_or(0, |r| r.0);
+        Some(Noted { lines, text: st.page.text[a..b].iter().collect(), at: a.saturating_sub(from), gone: false })
+    }
+
+    /// Replaces the marked notes. Returns the boxes to draw again.
+    pub fn set_noted(&self, noted: Vec<Noted>) -> Vec<Rect> {
+        let mut st = self.st.borrow_mut();
+        let st = &mut *st;
+        let mut bars = std::mem::take(&mut st.ov.note_bars);
+        st.noted = noted;
+        find_noted(st);
+        bars.extend(&st.ov.note_bars);
+        bars.into_iter().map(|(top, bottom)| self.css((0.0, top, st.page.w, bottom - top))).collect()
+    }
+
+    /// The top and height of each noted text in CSS pixels. `None` for one the page doesn't show.
+    pub fn noted_extents(&self) -> Vec<Option<(f64, f64)>> {
+        let st = self.st.borrow();
+        st.noted_at.iter().map(|r| r.and_then(|(a, b)| extent(&st, a, b)).map(|(top, bottom)| (f64::from(top) / self.scale(), f64::from(bottom - top) / self.scale()))).collect()
+    }
+
+    /// Whether the page has the words of noted text `i`, and not only its rows.
+    pub fn noted_words(&self, i: usize) -> bool {
+        let st = self.st.borrow();
+        st.noted_at.get(i).copied().flatten().is_some_and(|(a, b)| st.page.text[a..b].iter().copied().eq(st.noted[i].text.chars()))
+    }
+
+    pub fn noted_under(&self, x: f64, y: f64) -> Option<usize> {
+        let mut st = self.st.borrow_mut();
+        let st = &mut *st;
+        let (x, y) = (self.px(x), self.px(y));
+        let near = |st: &State, r: &Option<(usize, usize)>| r.and_then(|(a, b)| extent(st, a, b)).is_some_and(|(top, bottom)| y >= top && y <= bottom);
+        let over: Vec<usize> = (0..st.noted_at.len()).rev().filter(|&i| near(st, &st.noted_at[i])).collect();
+        over.into_iter().find(|&i| {
+            let Some((a, b)) = st.noted_at[i] else { return false };
+            match_rects(st, a, b, true).into_iter().any(|r| {
+                let left = r.0 + dx(st, r.4);
+                x >= left && x <= left + r.2 && y >= r.1 && y <= r.1 + r.3 && in_clip(st, r.4, x, y)
+            })
+        })
+    }
+
+    /// The selection's top and height, in CSS pixels.
+    pub fn selection_extent(&self) -> Option<(f64, f64)> {
+        let st = self.st.borrow();
+        let (top, bottom) = st.sel.and_then(|(a, b)| extent(&st, a, b))?;
+        Some((f64::from(top) / self.scale(), f64::from(bottom - top) / self.scale()))
     }
 
     pub fn has_selection(&self) -> bool {
@@ -848,11 +1046,13 @@ impl Engine {
 fn overlay(st: &mut State, top: f32, bottom: f32, items: &[u32]) {
     st.ov.marks.clear();
     st.ov.sel.clear();
-    if st.matches.is_empty() && st.sel.is_none() {
+    st.ov.noted.clear();
+    if st.matches.is_empty() && st.sel.is_none() && st.noted_at.is_empty() {
         return;
     }
     let texts = items.iter().map(|&i| &st.page.items[i as usize]).filter_map(|it| match it.k {
         Kind::Text { tx, .. } if tx != NO_TEXT => Some((tx, tx, it.h)),
+        Kind::Img { tx, .. } if tx != NO_TEXT => Some((tx, tx, 0.0)),
         _ => None,
     });
     let Some((lo, hi, tall)) = texts.reduce(|a, b| (a.0.min(b.0), a.1.max(b.1), a.2.max(b.2))) else { return };
@@ -870,13 +1070,61 @@ fn overlay(st: &mut State, top: f32, bottom: f32, items: &[u32]) {
     for i in from..to {
         let (a, b) = st.matches[i];
         let cur = Some(i) == st.cur;
-        for r in match_rects(st, a, b) {
-            st.ov.marks.push((r.0 + dx(st, r.4), r.1, r.2, r.3, cur));
+        // The selection's color is clear, so a match under it would show through and hide the text.
+        let (from, to) = st.sel.map_or((b, b), |(from, to)| (from.clamp(a, b), to.clamp(a, b)));
+        for (a, b) in [(a, from), (to, b)] {
+            for r in match_rects(st, a, b, false) {
+                st.ov.marks.push((r.0 + dx(st, r.4), r.1, r.2, r.3, cur));
+            }
+        }
+    }
+    let mut noted: Vec<(usize, usize)> = st.noted_at.iter().flatten().filter(|r| r.0 < hi && r.1 > lo).copied().collect();
+    noted.sort_unstable();
+    let mut to = lo;
+    for (a, b) in noted {
+        if b > to {
+            let rects = match_rects(st, a.max(to), b.min(hi), true);
+            let rects: Vec<_> = rects.into_iter().map(|r| (r.0 + dx(st, r.4), r.1, r.2, r.3, r.4)).collect();
+            st.ov.noted.extend(rects);
+            to = b;
         }
     }
     if let Some((a, b)) = st.sel {
-        st.ov.sel = match_rects(st, a.max(lo), b.min(hi)).into_iter().map(|r| (r.0 + dx(st, r.4), r.1, r.2, r.3)).collect();
+        st.ov.sel = match_rects(st, a.max(lo), b.min(hi), true).into_iter().map(|r| (r.0 + dx(st, r.4), r.1, r.2, r.3)).collect();
     }
+}
+
+/// The text that came from `lines`: the rows that start in them, else the block over them.
+fn rows_span(page: &Page, lines: (u32, u32)) -> Option<(usize, usize)> {
+    // Footnotes stand in the order they are cited, so the rows aren't sorted by line.
+    let rows = page.numbers.iter().enumerate().filter(|(_, n)| n.line >= lines.0 && n.line <= lines.1);
+    let spans = rows.map(|(i, n)| (n.tx, page.numbers.get(i + 1).map_or(page.text.len(), |next| next.tx)));
+    let blocks = || page.blocks.iter().filter(|b| b.start <= lines.1 && b.end >= lines.0).map(|b| b.tx);
+    let join = |a: (usize, usize), b: (usize, usize)| (a.0.min(b.0), a.1.max(b.1));
+    spans.reduce(join).or_else(|| blocks().reduce(join))
+}
+
+/// Finds each noted text on the page just laid out. Words that changed leave the mark on their whole rows.
+fn find_noted(st: &mut State) {
+    let page = &st.page;
+    let find = |n: &Noted| {
+        let (from, to) = rows_span(page, n.lines).filter(|_| !n.gone)?;
+        let (from, to) = trimmed(&page.text, from, to)?;
+        let words: Vec<char> = n.text.chars().collect();
+        let starts = page.text[from..to].windows(words.len().max(1)).enumerate().filter(|(_, w)| *w == words).map(|(i, _)| i);
+        let at = starts.min_by_key(|i| i.abs_diff(n.at));
+        Some(at.map_or((from, to), |i| (from + i, from + i + words.len())))
+    };
+    st.noted_at = st.noted.iter().map(find).collect();
+    let mut bars: Vec<(f32, f32)> = st.noted_at.iter().flatten().filter_map(|&(a, b)| extent(st, a, b)).collect();
+    bars.sort_by(|a, b| a.0.total_cmp(&b.0));
+    st.ov.note_bars = bars.into_iter().fold(vec![], |mut out: Vec<(f32, f32)>, b| {
+        match out.last_mut().filter(|l| b.0 <= l.1) {
+            Some(l) => l.1 = l.1.max(b.1),
+            None => out.push(b),
+        }
+        out
+    });
 }
 
 /// Unlike `match_rects`, this measures no text.
@@ -928,7 +1176,7 @@ fn pointer(st: &State, x: f32, y: f32) -> Pointer {
     for &(_, _, it) in &st.runs {
         let item = &p.items[it as usize];
         let d = dx(st, item.clip);
-        if on(item.x + d, item.y, item.w, item.h) && in_clip(st, item.clip, x, y) {
+        if matches!(item.k, Kind::Text { .. }) && on(item.x + d, item.y, item.w, item.h) && in_clip(st, item.clip, x, y) {
             return Pointer::Text;
         }
     }
@@ -938,10 +1186,10 @@ fn pointer(st: &State, x: f32, y: f32) -> Pointer {
 fn build_runs(page: &Page) -> Vec<(usize, usize, u32)> {
     let mut v = vec![];
     for (i, it) in page.items.iter().enumerate() {
-        if let Kind::Text { s, tx, .. } = &it.k
-            && *tx != NO_TEXT
-        {
-            v.push((*tx, s.chars().count(), i as u32));
+        match &it.k {
+            Kind::Text { s, tx, .. } if *tx != NO_TEXT => v.push((*tx, s.chars().count(), i as u32)),
+            Kind::Img { tx, .. } if *tx != NO_TEXT => v.push((*tx, 1, i as u32)),
+            _ => {}
         }
     }
     v.sort_by_key(|r| r.0);
@@ -954,7 +1202,8 @@ fn same_line(a: (f32, f32), b: (f32, f32)) -> bool {
     ((a.0 + a.1 / 2.0) - (b.0 + b.1 / 2.0)).abs() < a.1.min(b.1) / 2.0
 }
 
-fn match_rects(st: &mut State, a: usize, b: usize) -> Vec<(f32, f32, f32, f32, u16)> {
+/// A match skips the pictures between its words, and a selection takes them.
+fn match_rects(st: &mut State, a: usize, b: usize, pictures: bool) -> Vec<(f32, f32, f32, f32, u16)> {
     type Span = (f32, f32, f32, f32);
     struct Line {
         spans: Vec<Span>,
@@ -972,14 +1221,14 @@ fn match_rects(st: &mut State, a: usize, b: usize) -> Vec<(f32, f32, f32, f32, u
             break;
         }
         let item = &st.page.items[it as usize];
-        let Kind::Text { s, f, .. } = &item.k else { continue };
         let (ls, le) = (a.max(tx) - tx, b.min(tx + len) - tx);
-        if ls >= le {
+        if ls >= le || !pictures && matches!(item.k, Kind::Img { .. }) {
             continue;
         }
-        let x0 = st.fonts.char_x(*f, s, ls);
-        let x1 = st.fonts.char_x(*f, s, le);
-        let rtl = !f.lead.is_empty() || bidi::has_rtl(s);
+        let (x0, x1, rtl) = match &item.k {
+            Kind::Text { s, f, .. } => (st.fonts.char_x(*f, s, ls), st.fonts.char_x(*f, s, le), !f.lead.is_empty() || bidi::has_rtl(s)),
+            _ => (0.0, item.w, false),
+        };
         let span = (item.x + x0.min(x1), item.x + x0.max(x1), item.y, item.y + item.h);
         // Inline code sits a little lower and shorter, so the line test compares centers.
         if let Some(l) = lines.last_mut()
@@ -1031,14 +1280,17 @@ fn match_rects(st: &mut State, a: usize, b: usize) -> Vec<(f32, f32, f32, f32, u
 
 struct Hit {
     at: usize,
+    /// Set over a picture, which a drag takes whole.
+    picture: bool,
     phrases: Vec<(usize, Option<usize>)>,
 }
 
 fn dragged(p: &Hit, q: &Hit) -> (usize, usize) {
     let shared = p.phrases.iter().zip(&q.phrases).take_while(|(a, b)| a.0 == b.0).count();
     let end = |h: &Hit| h.phrases[shared..].iter().find_map(|p| p.1).unwrap_or(h.at);
-    let (p, q) = (end(p), end(q));
-    (p.min(q), p.max(q))
+    let (from, to) = (end(p), end(q));
+    let past = |h: &Hit, at: usize| if h.picture { h.at + 1 } else { at };
+    (from.min(to), past(p, from).max(past(q, to)))
 }
 
 fn phrase_edge(st: &State, ri: usize, depth: usize, x: f32) -> Option<usize> {
@@ -1075,11 +1327,25 @@ fn hit_char(st: &mut State, px: f32, py: f32) -> Option<Hit> {
             best = Some((d, ri));
         }
     }
-    let (_, ri) = best?;
+    let (_, mut ri) = best?;
+    let item = |ri: usize| &st.page.items[st.runs[ri].2 as usize];
+    let pic = item(ri);
+    if matches!(pic.k, Kind::Img { .. }) {
+        // Beside a picture, the nearest thing on its line counts, such as the words before it.
+        let off = |i: usize| {
+            let x = item(i).x + dx(st, item(i).clip);
+            (x - px).max(px - x - item(i).w).max(0.0)
+        };
+        let on_line = |i: &usize| (pic.y..=pic.y + pic.h).contains(&(item(*i).y + item(*i).h / 2.0));
+        let near = (0..ri).rev().take_while(on_line).chain((ri..st.runs.len()).take_while(on_line));
+        ri = near.min_by(|a, b| off(*a).total_cmp(&off(*b))).unwrap_or(ri);
+    }
     let (tx, len, it) = st.runs[ri];
     let d = dx(st, st.page.items[it as usize].clip);
     let item = &st.page.items[it as usize];
-    let Kind::Text { s, f, .. } = &item.k else { return None };
+    let Kind::Text { s, f, .. } = &item.k else {
+        return Some(Hit { at: tx, picture: true, phrases: vec![] });
+    };
     let (s, f, left, rel) = (s.clone(), *f, item.x, px - item.x - d);
     let ids: Vec<usize> = item.phrases.iter().map(|p| p.id).collect();
     let mut idx = 0;
@@ -1092,7 +1358,139 @@ fn hit_char(st: &mut State, px: f32, py: f32) -> Option<Hit> {
     }
     let x = left + st.fonts.char_x(f, &s, idx);
     let phrases = ids.into_iter().enumerate().map(|(depth, id)| (id, phrase_edge(st, ri, depth, x))).collect();
-    Some(Hit { at: tx + idx, phrases })
+    Some(Hit { at: tx + idx, picture: false, phrases })
+}
+
+/// `a..b` without the white space at its ends, or `None` when nothing else is in it.
+fn trimmed(t: &[char], a: usize, b: usize) -> Option<(usize, usize)> {
+    let b = b.min(t.len());
+    let a = (a..b).find(|&i| !t[i].is_whitespace())?;
+    Some((a, (a..b).rfind(|&i| !t[i].is_whitespace())? + 1))
+}
+
+fn row_at(page: &Page, i: usize) -> Option<(usize, usize)> {
+    let next = page.numbers.partition_point(|n| n.tx <= i);
+    let from = next.checked_sub(1).map_or(0, |k| page.numbers[k].tx);
+    trimmed(&page.text, from, page.numbers.get(next).map_or(page.text.len(), |n| n.tx))
+}
+
+fn next_row(page: &Page, b: usize) -> Option<(usize, usize)> {
+    let end = row_at(page, b.saturating_sub(1)).map_or(b, |r| r.1.max(b));
+    row_at(page, (end..page.text.len()).find(|&i| !page.text[i].is_whitespace())?)
+}
+
+fn prev_row(page: &Page, a: usize) -> Option<(usize, usize)> {
+    let start = row_at(page, a).map_or(a, |r| r.0.min(a));
+    row_at(page, (0..start.min(page.text.len())).rfind(|&i| !page.text[i].is_whitespace())?)
+}
+
+/// The characters drawn as one with the one at `i`.
+fn cluster(st: &State, i: usize) -> (usize, usize) {
+    if let Some(&(tx, _, it)) = run_at(st, i).map(|r| &st.runs[r])
+        && let Kind::Text { s, .. } = &st.page.items[it as usize].k
+    {
+        let mut from = tx;
+        for g in s.graphemes(true) {
+            let to = from + g.chars().count();
+            if i < to {
+                return (from, to);
+            }
+            from = to;
+        }
+    }
+    (i, i + 1)
+}
+
+fn run_at(st: &State, i: usize) -> Option<usize> {
+    let r = st.runs.partition_point(|r| r.0 + r.1 <= i);
+    st.runs.get(r).is_some_and(|run| run.0 <= i).then_some(r)
+}
+
+/// The first drawn character at or past `from`. White space is no stop, since nothing shows a cursor on it.
+fn next_char(st: &State, from: usize) -> Option<usize> {
+    (from..st.page.text.len()).find(|&i| !st.page.text[i].is_whitespace() && run_at(st, i).is_some())
+}
+
+fn prev_char(st: &State, to: usize) -> Option<usize> {
+    (0..to).rev().find(|&i| !st.page.text[i].is_whitespace() && run_at(st, i).is_some())
+}
+
+/// The first and last character of the word at `i`. Punctuation in a row counts as a word, as in Vim.
+fn vim_word(t: &[char], i: usize) -> (usize, usize) {
+    let class = |i: usize| t.get(i).map(|&c| (c.is_alphanumeric() || c == '_', c.is_whitespace()));
+    let same = |&k: &usize| class(k) == class(i);
+    ((0..i).rev().take_while(same).last().unwrap_or(i), (i + 1..t.len()).take_while(same).last().unwrap_or(i))
+}
+
+/// Where `m` takes the end of a selection at `at`. Words come and go whole, since Vim's `w` and `e` can leave a
+/// stray letter in a quote.
+fn extended(st: &mut State, fixed: usize, at: usize, m: Motion) -> Option<usize> {
+    match m {
+        Motion::NextWord | Motion::WordEnd if at >= fixed => step(st, at, Motion::WordEnd),
+        Motion::NextWord | Motion::WordEnd => Some(step(st, at, Motion::NextWord).unwrap_or(fixed).min(fixed)),
+        Motion::PrevWord if at > fixed => {
+            let from = vim_word(&st.page.text, at).0;
+            Some(prev_char(st, from).unwrap_or(fixed).max(fixed))
+        }
+        _ => step(st, at, m),
+    }
+}
+
+fn step(st: &mut State, at: usize, m: Motion) -> Option<usize> {
+    let (first, last) = cluster(st, at);
+    match m {
+        Motion::Left => prev_char(st, first),
+        Motion::Right => next_char(st, last),
+        Motion::NextWord => next_char(st, vim_word(&st.page.text, at).1 + 1),
+        Motion::WordEnd => next_char(st, last).map(|i| vim_word(&st.page.text, i).1),
+        Motion::PrevWord => prev_char(st, first).map(|i| vim_word(&st.page.text, i).0),
+        Motion::Top => next_char(st, 0),
+        Motion::Bottom => prev_char(st, st.page.text.len()),
+        Motion::LineStart => next_char(st, st.runs[line_at(st, run_at(st, at)?).0].0),
+        Motion::LineEnd => {
+            let (tx, len, _) = st.runs[line_at(st, run_at(st, at)?).1];
+            prev_char(st, tx + len)
+        }
+        Motion::Up | Motion::Down => {
+            let (from, to) = line_at(st, run_at(st, at)?);
+            let x = match st.aim {
+                Some(x) => x,
+                None => middle(st, at)?,
+            };
+            st.aim = Some(x);
+            let (mut from, mut to) = (from, to);
+            let on_line = loop {
+                let run = if m == Motion::Down { to + 1 } else { from.checked_sub(1)? };
+                if run >= st.runs.len() {
+                    return None;
+                }
+                (from, to) = line_at(st, run);
+                let text = st.runs[from].0..st.runs[to].0 + st.runs[to].1;
+                let on_line: Vec<usize> = text.filter(|&i| !st.page.text[i].is_whitespace()).collect();
+                if !on_line.is_empty() {
+                    break on_line;
+                }
+            };
+            on_line.into_iter().filter_map(|i| Some((i, (middle(st, i)? - x).abs()))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|n| n.0)
+        }
+    }
+}
+
+/// The first and last run on the line of run `r`.
+fn line_at(st: &State, r: usize) -> (usize, usize) {
+    let item = |r: usize| &st.page.items[st.runs[r].2 as usize];
+    let on = |i: &usize| item(*i).clip == item(r).clip && same_line((item(*i).y, item(*i).h), (item(r).y, item(r).h));
+    ((0..r).rev().take_while(on).last().unwrap_or(r), (r + 1..st.runs.len()).take_while(on).last().unwrap_or(r))
+}
+
+fn middle(st: &mut State, i: usize) -> Option<f32> {
+    let (tx, _, it) = st.runs[run_at(st, i)?];
+    let item = &st.page.items[it as usize];
+    let left = item.x + dx(st, item.clip);
+    Some(match &item.k {
+        Kind::Text { s, f, .. } => left + f32::midpoint(st.fonts.char_x(*f, s, i - tx), st.fonts.char_x(*f, s, i - tx + 1)),
+        _ => left + item.w / 2.0,
+    })
 }
 
 fn word_at(t: &[char], i: usize) -> (usize, usize) {
@@ -1127,6 +1525,9 @@ fn find_all(t: &[char], q: &str) -> Vec<(usize, usize)> {
     while i < t.len() {
         let (mut j, mut qi, mut ok) = (i, 0, true);
         while qi < qc.len() {
+            while qi > 0 && t.get(j) == Some(&PICTURE) {
+                j += 1;
+            }
             if qc[qi].is_whitespace() {
                 // A space in the query spans spaces and soft breaks, not a block or table cell boundary.
                 let gap = |c: char| c.is_whitespace() && c != '\n' && c != '\t';
@@ -1134,7 +1535,7 @@ fn find_all(t: &[char], q: &str) -> Vec<(usize, usize)> {
                     ok = false;
                     break;
                 }
-                while j < t.len() && gap(t[j]) {
+                while j < t.len() && (gap(t[j]) || t[j] == PICTURE) {
                     j += 1;
                 }
                 while qi < qc.len() && qc[qi].is_whitespace() {
@@ -1170,10 +1571,13 @@ mod tests {
         e.load(&src, Path::new("."), e.frame(), crate::theme::builtin("github-light").unwrap(), doc::Callouts::Github);
         let h = e.layout().height;
         assert_eq!(e.find("worker", None).len(), 4000);
+        let draw = || assert!(e.snapshot(h / 2.0, 200.0, 2.0, |n| Some(vec![0; n])).is_some());
+        draw();
+        let marks = e.st.borrow().ov.marks.len();
+        assert!((10..100).contains(&marks), "{marks} marks");
         e.reselect(Select::Range(0.0, 0.0, 640.0, h));
-        assert!(e.snapshot(h / 2.0, 200.0, 2.0, |n| Some(vec![0; n])).is_some());
+        draw();
         let st = e.st.borrow();
-        assert!((10..100).contains(&st.ov.marks.len()), "{} marks", st.ov.marks.len());
         assert!((5..50).contains(&st.ov.sel.len()), "{} selection boxes", st.ov.sel.len());
     }
 }

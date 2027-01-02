@@ -42,7 +42,8 @@ enum AtomKind {
     Word(String),
     Space,
     Hard,
-    Img(Rc<Bitmap>),
+    /// With what a quote calls it.
+    Img(Rc<Bitmap>, Rc<str>),
     Math(Rc<math::MBox>),
     /// A ruby's reading, drawn centered over the `span` of atoms that follow, its baseline `lift` above theirs.
     Ruby {
@@ -222,6 +223,7 @@ pub fn layout(fonts: &mut Fonts, th: &Theme, o: &Opts, doc: &Doc, images: &mut I
         let need = digits as f32 * l.fonts.measure(nf, "0") + (GUTTER_GAP + GUTTER_EDGE) * s;
         (mx, w) = make_room(mx, w, need, 40.0 * s);
     }
+    l.page.left = mx;
     for (i, b) in doc.blocks.iter().enumerate() {
         if i > 0 {
             y += l.gap(&doc.blocks[i - 1], b, false);
@@ -265,7 +267,8 @@ impl<'a> Layouter<'a> {
     fn take(&mut self, top: f32, baseline: f32) {
         let line = std::mem::take(&mut self.pend).saturating_sub(self.o.line_shift);
         if line > 0 && self.page.numbers.last().is_none_or(|n| n.line != line) {
-            self.page.numbers.push(SourceRow { line, top, baseline });
+            let tx = self.page.text.len();
+            self.page.numbers.push(SourceRow { line, tx, top, baseline });
         }
     }
 
@@ -293,6 +296,12 @@ impl<'a> Layouter<'a> {
         }
         let tx = self.page.text.len();
         self.page.text.extend(s.chars());
+        tx
+    }
+
+    fn note_picture(&mut self, quote: Rc<str>) -> usize {
+        let tx = self.note_text(PICTURE.encode_utf8(&mut [0; 4]));
+        self.page.pictures.insert(tx, quote);
         tx
     }
 
@@ -561,7 +570,7 @@ impl<'a> Layouter<'a> {
         let r = 8.0 * s;
         let icon = |me: &mut Self, cy: f32| {
             if let Some(bmp) = icons::bitmap(Icon::Alert(k), col, (2.0 * r).round() as u32) {
-                me.push(x + ind, cy - r, 2.0 * r, 2.0 * r, Kind::Img(bmp));
+                me.push(x + ind, cy - r, 2.0 * r, 2.0 * r, Kind::Img { b: bmp, tx: NO_TEXT });
             }
         };
         let (tc, tx) = if self.th.look == Look::Obsidian {
@@ -574,7 +583,7 @@ impl<'a> Layouter<'a> {
             let cy = *y + 8.0 * s;
             if (k as usize) < Alert::GITHUB.len() {
                 if let Some(bmp) = icons::bitmap(Icon::Octicon(k), col, (2.0 * r).round() as u32) {
-                    self.push(x + ind, cy - r, 2.0 * r, 2.0 * r, Kind::Img(bmp));
+                    self.push(x + ind, cy - r, 2.0 * r, 2.0 * r, Kind::Img { b: bmp, tx: NO_TEXT });
                 }
             } else {
                 // A kind GitHub doesn't have: Obsidian's icon, in GitHub's place.
@@ -595,7 +604,7 @@ impl<'a> Layouter<'a> {
             let end = if wrapped { tx + tw - fw } else { self.page.items[first..].iter().map(|it| it.x + it.w).fold(tx, f32::max) };
             let cy = ty0 + tc.lh * tc.size / 2.0;
             if let Some(bmp) = icons::bitmap(Icon::Fold(open), col, (2.0 * r).round() as u32) {
-                self.push(end + 4.0 * s, cy - r, 2.0 * r, 2.0 * r, Kind::Img(bmp));
+                self.push(end + 4.0 * s, cy - r, 2.0 * r, 2.0 * r, Kind::Img { b: bmp, tx: NO_TEXT });
             }
             self.page.toggles.push((x, y0, w, *y - y0, id));
         }
@@ -895,7 +904,8 @@ impl<'a> Layouter<'a> {
         self.mark(line.saturating_sub(u32::from(!src.is_empty())));
         let base = self.body_base(top);
         self.take(top, base);
-        let item = self.push(dx, top, dw, dh, Kind::Img(bmp.clone()));
+        let tx = self.note_picture(diagram_name(src, self.page.heads.last(), &tree).into());
+        let item = self.push(dx, top, dw, dh, Kind::Img { b: bmp.clone(), tx });
         let di = self.page.diagrams.len();
         self.page.copies.push(src.to_string());
         let ci = self.page.copies.len() - 1;
@@ -1231,7 +1241,7 @@ impl<'a> Layouter<'a> {
                     if let Some((bmp, dw, dh)) = drawn {
                         let f = FontKey::new(tc.size, tc.bits);
                         out.push(Atom {
-                            k: AtomKind::Img(bmp),
+                            k: AtomKind::Img(bmp, image_name(alt, src).into()),
                             w: dw,
                             f,
                             color: tc.color,
@@ -1575,7 +1585,7 @@ impl<'a> Layouter<'a> {
                     brk = None;
                     queue.push_front(a);
                     continue;
-                } else if lw + a.w > w && matches!(a.k, AtomKind::Img(_)) {
+                } else if lw + a.w > w && matches!(a.k, AtomKind::Img(..)) {
                     self.emit_line(&mut line, x, w, y, tc, false);
                     any_line = true;
                     line = vec![];
@@ -1738,9 +1748,10 @@ impl<'a> Layouter<'a> {
                         }
                     }
                 }
-                AtomKind::Img(b) => {
+                AtomKind::Img(b, quote) => {
                     let dh = a.up;
-                    self.push(x0, base - dh, a.w, dh, Kind::Img(b.clone()));
+                    let tx = self.note_picture(quote.clone());
+                    self.push(x0, base - dh, a.w, dh, Kind::Img { b: b.clone(), tx });
                 }
                 AtomKind::Ruby { rt, span, lift, .. } => {
                     let left = ruby_left(&line[i..], &xs[i..], *span);
@@ -1815,8 +1826,8 @@ impl<'a> Layouter<'a> {
                         Kind::Text { s: t.clone(), f: facing(r.f, t, levels[i]), color: r.color, under: r.under, strike: r.strike, asc: fa, tx: NO_TEXT },
                     );
                 }
-                AtomKind::Img(b) => {
-                    self.push(rx, base - r.up, r.w, r.up, Kind::Img(b.clone()));
+                AtomKind::Img(b, _) => {
+                    self.push(rx, base - r.up, r.w, r.up, Kind::Img { b: b.clone(), tx: NO_TEXT });
                 }
                 AtomKind::Math(m) => {
                     let mb = m.clone();
@@ -1834,6 +1845,33 @@ impl<'a> Layouter<'a> {
     fn emit_link(&mut self, link: u32, x0: f32, x1: f32, y: f32, h: f32) {
         self.page.links.push(LinkRect { x: x0, y, w: x1 - x0, h, clip: self.clip, link });
     }
+}
+
+fn image_name(alt: &str, src: &str) -> String {
+    let file = if src.starts_with("data:") { "" } else { src.split(['?', '#']).next().unwrap_or("").rsplit('/').next().unwrap_or("") };
+    match (alt.trim(), file) {
+        ("", "") => "Image".into(),
+        (name, "") | ("", name) => format!("Image: {name}"),
+        (alt, file) if alt == file => format!("Image: {file}"),
+        (alt, file) => format!("Image: {alt} ({file})"),
+    }
+}
+
+/// What a quote calls a Mermaid diagram, to tell it from the page's others.
+fn diagram_name(src: &str, head: Option<&Head>, tree: &resvg::usvg::Tree) -> String {
+    const WORDS: usize = 4;
+    let mut name = crate::render::mermaid::kind_name(src).to_string();
+    if let Some(h) = head.filter(|h| !h.text.trim().is_empty()) {
+        name.push_str(&format!(" in \"{}\"", h.text.trim()));
+    }
+    let words = crate::render::mermaid::labels(tree, WORDS + 1);
+    if !words.is_empty() {
+        name.push_str(&format!(": {}", words[..words.len().min(WORDS)].join(", ")));
+        if words.len() > WORDS {
+            name.push('…');
+        }
+    }
+    name
 }
 
 /// Whether a link leaves the page for the web or mail, which Obsidian marks with an arrow.

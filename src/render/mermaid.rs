@@ -3,7 +3,7 @@ use crate::render::doc::Block;
 use crate::render::svg::svg_tree;
 use crate::render::theme::Theme;
 use mermaid_rs_renderer::{RenderOptions, Theme as MTheme};
-use resvg::usvg::Tree;
+use resvg::usvg::{Group, Node, Tree};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
@@ -80,6 +80,55 @@ pub fn prefetch(blocks: &[Block], th: &Theme) {
     });
     memo.extend(done.into_iter().map(|(src, t)| ((look, src), t.map(Rc::new))));
     MEMO.set(memo);
+}
+
+/// The first `max` different labels, from the top left corner, since the drawing has the arrows' before the boxes'.
+/// Numbers alone say too little to count.
+pub(super) fn labels(tree: &Tree, max: usize) -> Vec<String> {
+    fn walk(g: &Group, out: &mut Vec<(f32, String)>) {
+        for n in g.children() {
+            match n {
+                Node::Group(g) => walk(g, out),
+                Node::Text(t) => {
+                    let text = t.chunks().iter().map(|c| c.text().trim()).collect::<Vec<_>>().join(" ");
+                    if text.chars().any(char::is_alphabetic) {
+                        let r = t.abs_bounding_box();
+                        out.push((r.left() + r.top(), text));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut found = vec![];
+    walk(tree.root(), &mut found);
+    found.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut out: Vec<String> = vec![];
+    for (_, text) in found {
+        if out.len() < max && !out.contains(&text) {
+            out.push(text);
+        }
+    }
+    out
+}
+
+pub(super) fn kind_name(src: &str) -> &'static str {
+    let body = src.trim_start().strip_prefix("---").and_then(|t| t.split_once("\n---")).map_or(src, |t| t.1);
+    let line = body.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with("%%")).unwrap_or("");
+    match line.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("") {
+        "flowchart" | "graph" => "Flowchart",
+        "sequenceDiagram" => "Sequence diagram",
+        "classDiagram" => "Class diagram",
+        "stateDiagram" => "State diagram",
+        "erDiagram" => "ER diagram",
+        "pie" => "Pie chart",
+        "gantt" => "Gantt chart",
+        "mindmap" => "Mind map",
+        "timeline" => "Timeline",
+        "journey" => "User journey",
+        "gitGraph" => "Git graph",
+        _ => "Diagram",
+    }
 }
 
 pub(super) fn svg(src: &str, th: &Theme) -> Option<String> {

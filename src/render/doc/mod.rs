@@ -1,6 +1,6 @@
 //! Markdown to a block tree. Inline content is flat runs with style flags.
 use pulldown_cmark::{BlockQuoteKind, CodeBlockKind, CowStr, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use unicode_properties::{GeneralCategory, GeneralCategoryGroup, UnicodeGeneralCategory};
 
 use crate::render::scheme;
@@ -206,6 +206,8 @@ pub struct Doc {
     pub links: Vec<String>,
     /// The 1-based source lines of each top-level block, where it has them.
     pub lines: Vec<Option<(u32, u32)>>,
+    /// The last source line of each row of text, by its first one.
+    pub row_ends: BTreeMap<u32, u32>,
     /// How many lines the source has.
     pub line_count: u32,
 }
@@ -282,21 +284,28 @@ fn only_comments(h: &str) -> bool {
 
 /// Inline tags start too, but inside a block that already has its lines.
 fn starts_block(ev: &Event) -> bool {
+    matches!(ev, Event::Start(_) | Event::Rule) && !is_inline(ev)
+}
+
+fn is_inline(ev: &Event) -> bool {
     match ev {
-        Event::Start(t) => !matches!(t, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Superscript | Tag::Subscript | Tag::Link { .. } | Tag::Image { .. }),
-        Event::Rule => true,
+        Event::Text(_) | Event::Code(_) | Event::InlineHtml(_) | Event::InlineMath(_) | Event::DisplayMath(_) | Event::FootnoteReference(_) => true,
+        Event::Start(t) => matches!(t, Tag::Emphasis | Tag::Strong | Tag::Strikethrough | Tag::Superscript | Tag::Subscript | Tag::Link { .. } | Tag::Image { .. }),
         _ => false,
     }
 }
 
 /// GitHub draws an alert only at the top level and with a body. Anywhere else it is a quote that starts with
 /// the literal marker.
-fn demote(kind: Alert, marker: Option<Marker>, mut blocks: Vec<Block>, line: u32) -> Block {
+fn demote(kind: Alert, marker: Option<Marker>, mut blocks: Vec<Block>, line: u32, row_ends: &mut BTreeMap<u32, u32>) -> Block {
     let m = marker.unwrap_or_else(|| Marker { text: format!("[!{}]", kind.title().to_uppercase()), hard: false, joins: false, body: false });
     let text = Inline::Text(m.text, Marks::default());
     match blocks.first_mut() {
         Some(Block::Para(v, at)) if m.joins => {
             v.splice(0..0, [text, if m.hard { Inline::Hard } else { Inline::Soft }]);
+            if let Some(&end) = row_ends.get(at) {
+                row_ends.insert(line, end);
+            }
             *at = line;
         }
         _ => blocks.insert(0, Block::Para(vec![text], line)),
@@ -328,6 +337,7 @@ struct Counts {
 struct Builder {
     stack: Vec<Frame>,
     inl: Vec<Inline>,
+    row_ends: BTreeMap<u32, u32>,
     cnt: Counts,
     link: Vec<u32>,
     /// The link depth a paragraph started at: GitHub closes an `<a>` left open inside it at its end.
@@ -535,7 +545,11 @@ impl Builder {
                         BlockQuoteKind::Caution => Alert::Caution,
                     };
                     let body = f.marker.as_ref().map_or(!blocks.is_empty(), |m| m.body);
-                    if matches!(self.top().kind, FrameKind::Root) && body { Block::Alert { kind: k, title: None, fold: None, body: blocks, line: f.line } } else { demote(k, f.marker, blocks, f.line) }
+                    if matches!(self.top().kind, FrameKind::Root) && body {
+                        Block::Alert { kind: k, title: None, fold: None, body: blocks, line: f.line }
+                    } else {
+                        demote(k, f.marker, blocks, f.line, &mut self.row_ends)
+                    }
                 }
             },
             FrameKind::Heading(l, id) => {
@@ -1226,6 +1240,7 @@ pub fn parse_for(src: &str, callouts: Callouts, dark: bool) -> Doc {
     let mut b = Builder {
         stack: vec![frame(FrameKind::Root)],
         inl: vec![],
+        row_ends: BTreeMap::new(),
         cnt: Counts::default(),
         link: vec![],
         para_links: 0,
@@ -1292,6 +1307,14 @@ pub fn parse_for(src: &str, callouts: Callouts, dark: bool) -> Doc {
         if b.inl.is_empty() {
             b.inl_at = b.at;
         }
+        let row = match ev {
+            Event::Start(Tag::HtmlBlock | Tag::CodeBlock(CodeBlockKind::Fenced(_))) => Some(b.at),
+            _ if is_inline(&ev) && b.code.is_none() && meta.is_none() => Some(b.inl_at),
+            _ => None,
+        };
+        if let Some(first) = row {
+            b.row_ends.entry(first).and_modify(|e| *e = last.max(*e)).or_insert(last);
+        }
         b.event(ev, &mut meta);
         if opens_quote {
             let i = b.stack.len() - 1;
@@ -1335,7 +1358,7 @@ pub fn parse_for(src: &str, callouts: Callouts, dark: bool) -> Doc {
         lines.push(None);
     }
     display_paras(&mut root.blocks);
-    Doc { blocks: root.blocks, links: b.links, lines, line_count: line(src.len().saturating_sub(1)) }
+    Doc { blocks: root.blocks, links: b.links, lines, row_ends: b.row_ends, line_count: line(src.len().saturating_sub(1)) }
 }
 
 /// Front matter's events and where the rest starts. Only at the top, as on GitHub.
@@ -1387,6 +1410,9 @@ impl Builder {
         }
         if !after.is_empty() {
             blocks.insert(0, Block::Para(after, at + 1));
+            if let Some(end) = self.row_ends.insert(at, at) {
+                self.row_ends.insert(at + 1, end);
+            }
         }
         let fold = fold.map(|open| {
             self.details_n += 1;

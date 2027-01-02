@@ -11,6 +11,7 @@ pub mod editor;
 pub mod error;
 #[doc(hidden)]
 pub mod headless;
+mod motion;
 #[doc(hidden)]
 pub mod render;
 #[doc(hidden)]

@@ -38,6 +38,7 @@ pub struct Palette {
     pub border: Rgb,
     pub skeleton: Rgb,
     pub link: Rgb,
+    pub note: Rgb,
 }
 
 impl Palette {
@@ -56,6 +57,7 @@ impl Palette {
             border: c("border"),
             skeleton: c("skeleton"),
             link: c("link"),
+            note: c(if tokens.contains_key("note") { "note" } else { "alert-warning" }),
         }
     }
 
@@ -136,6 +138,8 @@ const TOKENS: &[(&str, Kind)] = &[
 
 const OPTIONAL: &[(&str, Kind)] = &[
     ("code-fg", Kind::Color),
+    // Unset, `alert-warning`.
+    ("note", Kind::Color),
     ("inline-code-size", Kind::Nums(1, "a positive number such as 1")),
     // One color per heading level, `h1` to `h6`. Unset, `h1` to `h5` take `heading`.
     ("heading-colors", Kind::Colors(6)),
@@ -496,6 +500,12 @@ mod tests {
         assert_eq!(t.fonts("font-code"), light.fonts("font-code"));
         let t = parse("y.css", ":root{color-scheme:dark}").unwrap();
         assert_eq!(t.palette, builtin("github-dark").unwrap().palette);
+    }
+
+    #[test]
+    fn a_note_takes_its_own_color_or_the_warning_one() {
+        let note = |own: &str| parse("x.css", &format!(":root{{color-scheme:dark;--mddog-alert-warning:#111;{own}}}")).unwrap().palette.note;
+        assert_eq!((note(""), note("--mddog-note:#222")), (0x11_1111, 0x22_2222));
     }
 
     #[test]

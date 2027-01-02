@@ -6,12 +6,17 @@ use crate::render::text::{BOLD, FontKey, Fonts};
 use crate::render::theme::{Rgb, Theme};
 use std::rc::Rc;
 
+const NOTE_TINT: f64 = 0.16;
+
 /// Things drawn over the page that are not part of the display list.
 #[derive(Default, Clone)]
 pub struct Overlay {
     /// Highlight rects (page coordinates): (x, y, w, h, current)
     pub marks: Vec<(f32, f32, f32, f32, bool)>,
     pub sel: Vec<(f32, f32, f32, f32)>,
+    pub noted: Vec<(f32, f32, f32, f32, u16)>,
+    /// The top and bottom of each bar beside noted text.
+    pub note_bars: Vec<(f32, f32)>,
     pub hoff: Vec<f32>,
     /// Hovered button index and the one that shows "Copied!".
     pub hover_btn: Option<usize>,
@@ -135,7 +140,7 @@ pub fn render_into(fonts: &mut Fonts, cx: &Ctx, top: f32, h: usize, w: usize, it
                 }
             }
             Kind::Text { color, .. } => draw_text(ctx, fonts, it, x, *color),
-            Kind::Img(b) => ctx.image(x, y, iw, ih, b),
+            Kind::Img { b, .. } => ctx.image(x, y, iw, ih, b),
             Kind::Poly { pts, color, width, fill } => {
                 argb(ctx, *color, *fill);
                 argb(ctx, *color, !*fill);
@@ -159,6 +164,24 @@ pub fn render_into(fonts: &mut Fonts, cx: &Ctx, top: f32, h: usize, w: usize, it
             }
         }
         ctx.restore();
+    }
+    // A tint, so pictures, code and links keep their look.
+    for &(x, y, w, hh, clip) in &cx.ov.noted {
+        if y > top + h as f32 || y + hh < top {
+            continue;
+        }
+        ctx.save();
+        if let Some(hs) = (clip as usize).checked_sub(1).and_then(|i| page.hscroll.get(i)) {
+            ctx.clip(hs.x as f64, hs.y as f64, hs.w as f64, hs.h as f64);
+        }
+        ctx.fill_color(cx.th.note, NOTE_TINT);
+        ctx.fill_rect(x as f64, y as f64, w as f64, hh as f64);
+        ctx.restore();
+    }
+    for &(from, to) in cx.ov.note_bars.iter().filter(|b| b.0 <= top + h as f32 && b.1 >= top) {
+        ctx.fill_color(cx.th.note, 1.0);
+        rrect(ctx, f64::from(page.left) - 10.0 * s, f64::from(from), 3.0 * s, f64::from(to - from), 1.5 * s);
+        ctx.fill_path();
     }
     // Chrome's find-in-page look: a solid box with the text inside it drawn again in one dark color,
     // so the match reads the same over links, syntax colors and any theme. Before the scroll bars and

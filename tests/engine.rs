@@ -1,6 +1,6 @@
 //! Regressions in the engine's answers to the viewer's calls.
 
-use mddog::render::engine::{Engine, Frame, Pointer, Press, Select};
+use mddog::render::engine::{Engine, Frame, Motion, Pointer, Press, Select};
 
 fn engine(src: &str) -> Engine {
     let e = Engine::new(640.0, 2.0, false);
@@ -1690,4 +1690,392 @@ fn laying_out_the_same_frame_keeps_the_selection() {
     assert!(e.has_selection(), "an unchanged frame laid the page out again");
     e.lay_out(Frame { gutter: true, ..e.frame() });
     assert_eq!(numbers(&e), [1]);
+}
+
+/// Selects the first `word` on the page and gives the lines it came from.
+fn lines_of(e: &Engine, word: &str) -> Option<(u32, u32)> {
+    let [x, y, w, h] = e.search(word, None)[0][0];
+    e.select(Select::Range(x + 1.0, y + h / 2.0, x + w - 1.0, y + h / 2.0));
+    assert_eq!(e.selection_text(), word);
+    e.selection_lines()
+}
+
+#[test]
+fn a_selection_knows_its_source_lines() {
+    let src = "# Plan\n\nStore **buckets** in Redis so that\neach *instance* sees the same\ncounts after a restart.\n\n- first item\n- second item that is written\n  over two lines\n  - nested\n\n```rust\nlet alpha = 1;\nlet beta = 2;\n```\n\n| Name | Note |\n|------|------|\n| gamma | delta |\n\n> quoted\n> words\n\nLast[^b] one[^a].\n\n[^a]: Early note.\n[^b]: Late note\n    on two lines.\n";
+    let e = engine(src);
+    assert_eq!(e.selection_lines(), None);
+    for (word, want) in [
+        ("Plan", (1, 1)),
+        ("Redis", (3, 5)),
+        ("instance", (3, 5)),
+        ("restart", (3, 5)),
+        ("first", (7, 7)),
+        ("written", (8, 9)),
+        ("nested", (10, 10)),
+        ("alpha", (13, 13)),
+        ("beta", (14, 14)),
+        ("Name", (17, 17)),
+        ("delta", (19, 19)),
+        ("quoted", (21, 22)),
+        ("Last", (24, 24)),
+        ("Early", (26, 26)),
+        ("Late", (27, 28)),
+    ] {
+        assert_eq!(lines_of(&e, word), Some(want), "{word}");
+    }
+    let [x0, y0, _, h0] = e.search("Redis", None)[0][0];
+    let [x1, y1, w1, h1] = e.search("beta", None)[0][0];
+    e.select(Select::Range(x0 + 1.0, y0 + h0 / 2.0, x1 + w1 - 1.0, y1 + h1 / 2.0));
+    assert_eq!(e.selection_lines(), Some((3, 14)));
+}
+
+#[test]
+fn rows_in_html_front_matter_and_alerts_keep_their_own_lines() {
+    let e = engine("<details open>\n<summary>Sum</summary>\n\nalpha\nbeta\n\n- gamma\n\n</details>\n\nnext\n");
+    assert_eq!((lines_of(&e, "alpha"), lines_of(&e, "gamma"), lines_of(&e, "next")), (Some((4, 5)), Some((7, 7)), Some((11, 11))));
+    let e = engine("---\nalpha: x\nbeta: y\n---\n\n> [!NOTE]\n> gamma\n> more\n\n- item\n\n  > [!NOTE]\n  > delta\n  > more\n");
+    assert_eq!((lines_of(&e, "alpha"), lines_of(&e, "beta"), lines_of(&e, "gamma"), lines_of(&e, "delta")), (Some((2, 2)), Some((3, 3)), Some((7, 8)), Some((12, 14))));
+}
+
+#[test]
+fn every_line_ending_gives_the_same_lines() {
+    let src = "- alpha\n- beta\n\n  gamma\n  more\n\n> delta\n>\n> - nest\n>\n\nlast\n";
+    for eol in ["\n", "\r\n", "\r"] {
+        let e = engine(&src.replace('\n', eol));
+        let rows = ["alpha", "beta", "gamma", "delta", "nest", "last"].map(|w| lines_of(&e, w).unwrap());
+        assert_eq!(rows, [(1, 1), (2, 2), (4, 5), (7, 7), (9, 9), (12, 12)], "{eol:?}");
+    }
+}
+
+#[test]
+fn a_selection_steps_and_extends_by_rows() {
+    let e = engine("# Title\n\nOne para\non two lines.\n\n- item\n\n```\ncode a\n\ncode b\n```\n\n| h |\n|---|\n| c |\n");
+    let go = |s| {
+        e.select(s);
+        (e.selection_text(), e.selection_lines().unwrap())
+    };
+    let is = |text: &str, lines| (text.to_string(), lines);
+    assert_eq!(go(Select::RowBelow(0.0)), is("Title", (1, 1)));
+    assert_eq!(go(Select::PrevRow), is("Title", (1, 1)), "nothing is above the first row");
+    assert_eq!(go(Select::NextRow), is("One para on two lines.", (3, 4)));
+    for (sel, lines, up) in [
+        (Select::ExtendDown, (3, 6), false),
+        (Select::ExtendDown, (3, 9), false),
+        (Select::ExtendUp, (3, 6), false),
+        (Select::ExtendUp, (3, 4), false),
+        (Select::ExtendUp, (1, 4), true),
+        (Select::ExtendUp, (1, 4), true),
+        (Select::ExtendDown, (3, 4), true),
+        (Select::ExtendDown, (3, 6), false),
+    ] {
+        assert_eq!((go(sel).1, e.selects_up()), (lines, up), "{sel:?}");
+    }
+    assert_eq!(go(Select::NextRow), is("code a", (9, 9)));
+    assert_eq!(go(Select::NextRow), is("code b", (11, 11)), "a blank line of code is no stop");
+    assert_eq!(go(Select::PrevRow), is("code a", (9, 9)));
+    go(Select::NextRow);
+    assert_eq!((go(Select::NextRow), go(Select::NextRow)), (is("h", (14, 14)), is("c", (16, 16))));
+    assert_eq!(go(Select::NextRow), is("c", (16, 16)), "nothing is below the last row");
+    assert_eq!(go(Select::RowBelow(1e6)), is("c", (16, 16)));
+
+    // From a part of a row, the step leaves the row.
+    lines_of(&e, "para");
+    assert_eq!(go(Select::NextRow), is("item", (6, 6)));
+    let e = engine("![](missing.png)\n");
+    e.select(Select::NextRow);
+    assert_eq!(e.selection_lines(), None);
+}
+
+#[test]
+fn vim_keys_move_a_cursor_and_grow_a_selection() {
+    let e = engine("# Title\n\nWe store it in Redis, with a 30-day limit.\n\n- next to last\n- caf\u{e9} \u{1f469}\u{200d}\u{1f4bb} z\n");
+    let go = |s| {
+        e.select(s);
+        e.selection_text()
+    };
+    assert_eq!(go(Select::Cursor(0.0)), "T");
+    for (m, at) in [
+        (Motion::Left, "T"),
+        (Motion::Right, "i"),
+        (Motion::WordEnd, "e"),
+        (Motion::NextWord, "W"),
+        (Motion::NextWord, "s"),
+        (Motion::WordEnd, "e"),
+        (Motion::PrevWord, "s"),
+        (Motion::LineEnd, "."),
+        (Motion::LineStart, "W"),
+        (Motion::Up, "T"),
+        (Motion::Up, "T"),
+        (Motion::Bottom, "z"),
+        (Motion::Left, "\u{1f469}\u{200d}\u{1f4bb}"),
+        (Motion::Left, "\u{e9}"),
+        (Motion::Top, "T"),
+    ] {
+        assert_eq!(go(Select::Move(m)), at, "{m:?}");
+    }
+
+    // From a match, words come and go whole.
+    e.search("redis", None);
+    assert_eq!(go(Select::Match), "Redis");
+    for (sel, text, up) in [
+        (Select::Extend(Motion::NextWord), "Redis,", false),
+        (Select::Extend(Motion::NextWord), "Redis, with", false),
+        (Select::Extend(Motion::NextWord), "Redis, with a", false),
+        (Select::Extend(Motion::PrevWord), "Redis, with", false),
+        (Select::Extend(Motion::PrevWord), "Redis,", false),
+        (Select::Extend(Motion::Left), "Redis", false),
+        (Select::SwapEnds, "Redis", true),
+        (Select::Extend(Motion::PrevWord), "in Redis", true),
+        (Select::Extend(Motion::LineStart), "We store it in Redis", true),
+        (Select::Extend(Motion::NextWord), "store it in Redis", true),
+        (Select::SwapEnds, "store it in Redis", false),
+        (Select::Extend(Motion::LineEnd), "store it in Redis, with a 30-day limit.", false),
+        (Select::WholeRows, "We store it in Redis, with a 30-day limit.", false),
+    ] {
+        assert_eq!((go(sel), e.selects_up()), (text.to_string(), up), "{sel:?}");
+    }
+    // From a cursor, the letter it was on stays, as in Vim.
+    go(Select::Cursor(0.0));
+    for _ in 0..5 {
+        go(Select::Move(Motion::NextWord));
+    }
+    assert_eq!(e.selection_text(), "R");
+    assert_eq!(go(Select::Extend(Motion::PrevWord)), "in R");
+}
+
+#[test]
+fn a_match_stays_selected_whole() {
+    use Motion::{Bottom, Down, Left, LineEnd, LineStart, NextWord, PrevWord, Right, Top, Up, WordEnd};
+    let e = engine("First line\n\nWe store sessions in Redis with a limit.\n\nLast line\n");
+    let check = |query: &str, steps: &[(Select, &str)]| {
+        e.search(query, None);
+        e.select(Select::Match);
+        for &(sel, text) in steps {
+            e.select(sel);
+            assert_eq!(e.selection_text(), text, "{query}: {sel:?}");
+        }
+    };
+    let x = Select::Extend;
+    check(
+        "redis",
+        &[
+            (x(NextWord), "Redis with"),
+            (x(NextWord), "Redis with a"),
+            (x(PrevWord), "Redis with"),
+            (x(PrevWord), "Redis"),
+            (x(PrevWord), "in Redis"),
+            (x(PrevWord), "sessions in Redis"),
+            (x(WordEnd), "in Redis"),
+            (x(NextWord), "Redis"),
+            (x(NextWord), "Redis with"),
+            (x(LineStart), "We store sessions in Redis"),
+            (x(LineEnd), "Redis with a limit."),
+        ],
+    );
+    check("redis", &[(x(Left), "n Redis"), (x(Right), "Redis"), (x(Right), "Redis w"), (x(Left), "Redis"), (x(Left), "n Redis")]);
+    check("redis", &[(x(Top), "First line\nWe store sessions in Redis"), (x(Bottom), "Redis with a limit.\nLast line")]);
+    // After `o`, the end that moves stops at the match, and the other end stays.
+    check("redis", &[(x(PrevWord), "in Redis"), (Select::SwapEnds, "in Redis"), (x(NextWord), "in Redis with"), (x(PrevWord), "in Redis"), (x(PrevWord), "in Redis"), (x(NextWord), "in Redis with")]);
+    check("edi", &[(x(PrevWord), "Redi"), (x(NextWord), "edi"), (x(NextWord), "edis"), (x(PrevWord), "edi")]);
+    for (m, back) in [(Down, Up), (Up, Down)] {
+        check("redis", &[]);
+        e.select(x(m));
+        let text = e.selection_text();
+        assert!(text.contains("Redis") && text.contains('\n'), "{m:?}: {text}");
+        e.select(x(back));
+        assert!(e.selection_text().contains("Redis"), "{back:?}: {}", e.selection_text());
+    }
+}
+
+#[test]
+fn a_selected_match_looks_like_other_selected_text() {
+    let e = engine("Keep it in Redis\n");
+    let drawn = || e.snapshot(0.0, 100.0, 2.0, |n| Some(vec![0; n])).unwrap().rgba;
+    e.search("redis", None);
+    let found = drawn();
+    e.select(Select::Match);
+    let both = drawn();
+    e.search_clear();
+    assert!(both == drawn() && both != found);
+}
+
+#[test]
+fn up_and_down_keep_their_column_and_scroll_a_wide_block() {
+    let e = engine(&format!("```\nabcdefgh\nij\nklmnopqr\n{}Z\n```\n", "x".repeat(400)));
+    let go = |s| {
+        let rects = e.select(s).1;
+        (e.selection_text(), rects.len())
+    };
+    go(Select::Cursor(0.0));
+    for _ in 0..5 {
+        go(Select::Move(Motion::Right));
+    }
+    let down = [0, 1].map(|_| go(Select::Move(Motion::Down)).0);
+    assert_eq!(down, ["j", "p"]);
+    go(Select::Move(Motion::Down));
+    let (text, rects) = go(Select::Move(Motion::LineEnd));
+    assert_eq!(text, "Z");
+    assert!(rects > 1 && e.code_positions() != [0.0], "the block didn't follow the cursor");
+}
+
+#[test]
+fn a_cursor_stops_on_a_picture() {
+    let e = with_pictures("above\n\n![A dot](diagram.svg)\n\nbelow\n");
+    e.select(Select::Cursor(0.0));
+    e.select(Select::Move(Motion::Down));
+    assert_eq!(e.selection_quote(), "Image: A dot (diagram.svg)");
+    e.select(Select::Move(Motion::Down));
+    assert_eq!(e.selection_text().chars().count(), 1);
+}
+
+/// A page beside the fixtures, so it can show their pictures.
+fn with_pictures(src: &str) -> Engine {
+    let e = engine("");
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures");
+    e.load(src, &dir, e.frame(), mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()), mddog::render::doc::Callouts::Github);
+    e
+}
+
+#[test]
+fn a_picture_is_selected_whole_and_quoted_by_name() {
+    let e = with_pictures("above\n\n![A dot](diagram.svg)\n\n```mermaid\n%% why\nflowchart LR\n  A --> B\n```\n\nbelow\n");
+    let go = |s| {
+        e.select(s);
+        (e.selection_quote(), e.selection_lines())
+    };
+    let is = |quote: &str, lines| (quote.to_string(), Some(lines));
+    assert_eq!(go(Select::RowBelow(0.0)), is("above", (1, 1)));
+    assert_eq!(go(Select::NextRow), is("Image: A dot (diagram.svg)", (3, 3)));
+    let (top, height) = e.selection_extent().unwrap();
+    assert!(height >= 22.0, "the highlight covers the picture: {height}");
+    assert_eq!(e.selection_text(), "", "a copy has no stand-in for it");
+    assert_eq!(go(Select::NextRow), is("Flowchart: A, B", (5, 9)));
+    assert_eq!(go(Select::NextRow), is("below", (11, 11)));
+
+    assert_eq!(go(Select::Range(10.0, top + 5.0, 12.0, top + 6.0)), is("Image: A dot (diagram.svg)", (3, 3)));
+    let [x, y, w, h] = e.search("below", None)[0][0];
+    assert_eq!(go(Select::Range(10.0, top + 5.0, x + w + 5.0, y + h / 2.0)).1, Some((3, 11)));
+    assert_eq!(e.selection_text(), "below");
+}
+
+#[test]
+fn pictures_stay_out_of_search_and_copies() {
+    let e = with_pictures("one ![dot](diagram.svg) two\n\n| a | b | c |\n|---|---|---|\n| x | ![dot](diagram.svg) | z |\n\n![dot](diagram.svg)\n\nend\n");
+    assert_eq!(e.search("one two", None).len(), 1, "a match spans a picture, as it spans a line break");
+    e.select(Select::Range(0.0, 0.0, 1e5, 1e5));
+    assert_eq!(e.selection_text().trim_end(), "one two\na\tb\tc\nx\t\tz\nend");
+}
+
+/// Selects the first `word` and returns it as a note keeps it.
+fn noted(e: &Engine, word: &str, nth: usize) -> mddog::render::engine::Noted {
+    let [x, y, w, h] = e.search(word, None)[nth][0];
+    e.select(Select::Range(x + 1.0, y + h / 2.0, x + w - 1.0, y + h / 2.0));
+    e.selected().unwrap()
+}
+
+#[test]
+fn noted_text_is_found_again_after_a_new_layout() {
+    let src = "# One\n\nred blue red\nblue red\n\n<details><summary>More</summary>\n\ninside\n\n</details>\n";
+    let e = engine(src);
+    let third = noted(&e, "red", 2);
+    assert_eq!((third.lines, third.text.as_str(), third.at), ((3, 4), "red", 18));
+    let boxed = |e: &Engine| {
+        e.select(Select::Noted(0));
+        (e.selection_text(), e.selection_extent())
+    };
+    let want = (e.selection_text(), e.selection_extent());
+    let [x, y, w, h] = e.search("red", None)[2][0];
+    assert_eq!(e.set_noted(vec![third.clone()]).len(), 1);
+    assert_eq!((boxed(&e), e.noted_extents()), (want.clone(), vec![want.1]));
+    assert_eq!((e.noted_under(x + w / 2.0, y + h / 2.0), e.noted_under(x - 20.0, y + h / 2.0)), (Some(0), None));
+
+    let narrow = Frame { width: e.frame().width / 2.0, ..e.frame() };
+    e.lay_out(narrow);
+    let [_, y, ..] = e.search("red", None)[2][0];
+    assert_eq!(e.noted_extents()[0].unwrap().0, y, "the third one still");
+
+    // Words that are gone leave the mark on their rows, and ones in a closed section on its summary.
+    let gone = mddog::render::engine::Noted { text: "green".into(), ..third };
+    let inside = mddog::render::engine::Noted { lines: (8, 8), text: "inside".into(), ..Default::default() };
+    e.set_noted(vec![gone, inside]);
+    assert_eq!(boxed(&e).0, "red blue red blue red");
+    e.select(Select::Noted(1));
+    assert_eq!(e.selection_text(), "More");
+    assert_eq!(e.set_noted(vec![]).len(), 2, "the old marks are drawn over");
+    assert_eq!(e.noted_extents(), vec![]);
+}
+
+#[test]
+fn a_note_tints_its_text_and_draws_a_bar() {
+    let e = engine("above\n\nplain words\n\n![A dot](diagram.svg)\n");
+    let shot = |e: &Engine| e.snapshot(0.0, e.layout().height, 1.0, |n| Some(vec![0u8; n])).unwrap();
+    let [x, y, w, h] = e.search("words", None)[0][0];
+    let before = shot(&e);
+    e.set_noted(vec![noted(&e, "words", 0)]);
+    e.select(Select::Clear);
+    let after = shot(&e);
+    let changed: Vec<(f64, f64)> =
+        (0..before.width * before.height).filter(|i| before.rgba[i * 4..i * 4 + 4] != after.rgba[i * 4..i * 4 + 4]).map(|i| ((i % before.width) as f64, (i / before.width) as f64)).collect();
+    assert!(changed.iter().all(|p| p.1 >= y - 1.0 && p.1 <= y + h + 1.0), "only its row changes");
+    assert!(changed.iter().any(|p| p.0 < 24.0) && changed.iter().any(|p| p.0 > x && p.0 < x + w));
+    assert!(!changed.iter().any(|p| p.0 > 24.0 && p.0 < x - 1.0), "the word before it stays");
+    e.set_noted(vec![]);
+    assert!(shot(&e).rgba == before.rgba);
+}
+
+#[test]
+fn a_quote_tells_one_picture_from_another() {
+    let src = "```mermaid\nflowchart LR\n  A1 --> B1\n```\n\n## How it works\n\n```mermaid\nflowchart LR\n  Browser -->|reads| Redis\n```\n\n```mermaid\npie\n  \"Dogs\" : 40\n  \"Cats\" : 60\n```\n\n\
+               ```mermaid\nflowchart TD\n  One --> Two --> Three --> Four --> Five\n```\n\n![](diagram.svg)\n\n![diagram.svg](diagram.svg#gh-light-mode-only)\n\nsee ![A dot](diagram.svg) here\n";
+    let e = with_pictures(src);
+    e.select(Select::RowBelow(0.0));
+    let quotes: Vec<String> = (0..8)
+        .map(|_| {
+            let quote = e.selection_quote();
+            e.select(Select::NextRow);
+            quote
+        })
+        .collect();
+    let want = [
+        "Flowchart: A1, B1",
+        "How it works",
+        "Flowchart in \"How it works\": Browser, reads, Redis",
+        "Pie chart in \"How it works\": Dogs, Cats",
+        "Flowchart in \"How it works\": One, Two, Three, Four…",
+        "Image: diagram.svg",
+        "Image: diagram.svg",
+        "see [Image: A dot (diagram.svg)] here",
+    ];
+    assert_eq!(quotes, want);
+}
+
+#[test]
+fn a_listed_note_scrolls_its_wide_block_to_its_words() {
+    let e = engine(&format!("```\n{} far end\n```\n", "x ".repeat(200)));
+    let far = noted(&e, "far", 0);
+    e.select(Select::WholeRows);
+    let row = e.selected().unwrap();
+    e.search_clear();
+    e.set_noted(vec![far, row]);
+    let listed = |i| {
+        e.select(Select::Noted(i));
+        e.code_positions()[0]
+    };
+    e.code_restore(&[0.0]);
+    let at = listed(0);
+    assert!(at > 0.0, "the words stay off to the right");
+    assert_eq!(listed(0), at);
+    assert_eq!(listed(1), 0.0, "a row wider than the block shows from its start");
+}
+
+#[test]
+fn the_cursor_passes_a_code_line_of_spaces() {
+    let e = engine("```\na\n  \nb\n```\n\nend\n");
+    e.select(Select::Cursor(0.0));
+    let go = |m| {
+        e.select(Select::Move(m));
+        e.selection_text()
+    };
+    assert_eq!([go(Motion::Down), go(Motion::Down), go(Motion::Up), go(Motion::Up)], ["b", "d", "b", "a"]);
 }
