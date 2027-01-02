@@ -116,6 +116,9 @@ impl Comments {
             return None;
         }
         let comment = self.list.remove(at);
+        if at < self.last {
+            self.last -= 1;
+        }
         let place = comment.place();
         self.deleted.push(vec![(at, comment)]);
         Some(place)
@@ -424,6 +427,15 @@ mod tests {
         assert_eq!((n.undo().as_deref(), n.list.len()), (Some("2 comments"), 2));
         assert_eq!((n.undo().as_deref(), n.last), (Some("the comment on a.md:5"), 1));
         assert_eq!((places(&n), n.undo(), n.delete(9)), (places(&three()), None, None));
+    }
+
+    #[test]
+    fn the_list_opens_on_the_comment_saved_last_after_a_delete_above_it() {
+        let mut n = three();
+        n.edit(1);
+        assert!(n.save("again") && n.last == 1);
+        n.delete(0);
+        assert_eq!(n.list[n.last].text, "again");
     }
 
     #[test]

@@ -681,9 +681,9 @@ impl App {
 
     fn handle_key(&mut self, key: Key) -> Vec<Action> {
         if let Key::Paste(starts) = key {
-            let noting = self.comments.draft.is_some();
-            self.pasting = starts && noting;
-            return if noting && !starts { vec![Action::Status] } else { vec![] };
+            let commenting = self.comments.draft.is_some();
+            self.pasting = starts && commenting;
+            return if commenting && !starts { vec![Action::Status] } else { vec![] };
         }
         let held = self.prefix.take();
         if key == Key::Copy {

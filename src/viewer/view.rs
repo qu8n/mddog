@@ -1605,8 +1605,9 @@ impl Viewer {
     }
 
     fn close_comments(&mut self) {
-        self.app.comment_list = None;
+        // While the list is still open, since this draws the panel.
         self.select(Select::Clear);
+        self.app.comment_list = None;
         let from = self.comments_from.take();
         self.fit_page(from);
     }

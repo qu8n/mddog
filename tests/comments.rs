@@ -185,6 +185,8 @@ fn the_list_moves_the_page_and_closing_it_goes_back() {
     s.keys("gg").keys("jjjjjjjjjj").keys("jjjjjjjjjj").keys("V").keys("aBefore\r").keys("\x1b");
     s.keys("A").keys("G").keys("gg").keys("\x1b").keys("V").keys("aClosed\r").keys("\x1b");
     s.keys("A").keys("G").keys("\r").keys("\x7f").keys("\x1b").keys("V").keys("aBack\r");
+    let drawn = String::from_utf8_lossy(&s.v.out.lock().unwrap()).contains("TABLE OF CONTENTS");
+    assert!(!drawn, "a contents panel flashed as the list closed");
     let out = s.quit();
     let places: Vec<&str> = out.lines().filter(|l| l.starts_with("## ")).collect();
     assert!(places.len() == 5 && places[1] == places[2] && places[2] == places[3] && places[0] != places[1] && places[3] != places[4], "{places:?}");
