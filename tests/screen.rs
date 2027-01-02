@@ -175,7 +175,20 @@ fn walk(name: &str, version: &str, env: &[(&str, &str)]) {
     w.keys("\x7f").fresh();
     w.keys("\t").fresh();
     w.keys("\x7f").keys("gg").fresh();
-    w.keys("T").keys("j").fresh();
+    w.keys("T").keys("j").keys("\x1b").fresh();
+    // Notes: rows selected with the keys, a reload under an open prompt, and the list.
+    w.keys("V").keys("jjjJK").keys("aWhy?").resize(100, 40, (9, 19)).keys(" Say so\r").fresh();
+    w.keys("V").keys("GGj").keys("K").keys("a").save("a.md", &format!("new\n\n{long}")).keys("Late\r");
+    w.keys("A").keys("k").resize(90, 35, (9, 19)).keys("\x1b").fresh();
+    w.keys("/line\r").keys("v").keys("wwjb$0o").keys("n").keys("h").keys("\x1b").keys("\x1b").fresh();
+    w.keys("v").keys("wjlGk").resize(100, 40, (9, 19)).keys("v").keys("jJKV").keys("\x1b").resize(90, 35, (9, 19)).fresh();
+    w.keys("t").keys("A").keys("\r").keys("\x1b").fresh();
+    w.keys("A").keys("x").keys("u").keys("X").keys("\x1b").fresh();
+    w.keys("A").keys("u").keys("gg").mouse(DOWN, (60, 10), 'M').mouse(DOWN, (5, 5), 'M').mouse(0, (5, 5), 'M').mouse(0, (5, 5), 'm');
+    w.resize(45, 30, (9, 19)).keys("k").resize(90, 35, (9, 19)).save("a.md", &long).keys("\x1b").fresh();
+    w.resize(45, 30, (9, 19)).keys("T").keys("A").keys("\x1b").fresh();
+    w.resize(90, 35, (9, 19)).keys("T").keys("j").keys("A").keys("j").keys("\r").keys("\x7f").keys("\x1b").fresh();
+    w.keys("t");
     w.quit();
 }
 

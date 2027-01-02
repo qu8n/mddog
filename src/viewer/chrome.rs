@@ -3,7 +3,7 @@ use super::keys::{self, Bind, Cmd, Keymap};
 use super::themes;
 use crate::render::bidi;
 use crate::term;
-use crate::theme::{Palette, bg, fg};
+use crate::theme::{Palette, Rgb, bg, fg};
 
 const NOTICE_ROOM: usize = 30;
 
@@ -22,7 +22,9 @@ impl Chrome<'_> {
         let (line, lw, _) = self.bottom();
         let p = &self.palette;
         out.push_str(&format!("\x1b[{rows};1H\x1b[0m{}{}{line}{}", bg(p.bar_bg), fg(p.fg_muted), p.reset()));
-        if self.img_col > 0 && !self.app.help {
+        if let Some(at) = self.app.note_list {
+            self.notes(at, out);
+        } else if self.img_col > 0 && !self.app.covered() {
             self.sidebar(out);
         }
         if self.app.prompt.is_some() {
@@ -63,6 +65,11 @@ impl Chrome<'_> {
         let (mut line, lw) = if self.app.shown_link_url().is_some() && term::width(&left) > max && max > 0 {
             let (cut, w) = term::fit(&left, max - 1);
             (cut + "…", w + 1)
+        } else if self.app.notes.draft.is_some() && term::width(&left) > max {
+            let label = self.app.prompt_label();
+            let (label, rest) = left.split_at(if term::width(&label) * 2 > max { 0 } else { label.len() });
+            let (end, w) = tail(rest, max - term::width(label));
+            (format!("{label}{end}"), term::width(label) + w)
         } else {
             term::fit(&left, max)
         };
@@ -98,12 +105,15 @@ impl Chrome<'_> {
         let mut lines: Vec<(String, bool)> = vec![(String::new(), false), (title.into(), false), ("─".repeat(content), false)];
         // Only the entries that fit: a long list costs as much to draw as a short one.
         let fit = rows.saturating_sub(lines.len());
+        let mut noted = vec![];
         for (i, e) in self.app.entries.iter().enumerate().skip(self.app.toc_offset as usize).take(fit) {
+            if self.app.section_noted(i) {
+                noted.push(lines.len());
+            }
             let title = term::printable(&e.title);
             let label = format!("{}{title}", " ".repeat(1 + 2 * usize::from(e.depth)));
             let max = content.saturating_sub(1);
-            let label = if term::width(&label) > max { term::fit(&label, max.saturating_sub(1)).0 + "…" } else { label };
-            lines.push((label, current == Some(i)));
+            lines.push((clip(&label, max), current == Some(i)));
         }
         for r in 0..rows {
             let (text, active) = lines.get(r).cloned().unwrap_or_default();
@@ -129,6 +139,9 @@ impl Chrome<'_> {
                 Some(_) => format!("{line}▕ ▏"),
             };
             out.push_str(&format!("\x1b[{};1H{reset}{style}{text}{}{reset}{edge}{reset}", r + 1, " ".repeat(pad)));
+            if noted.contains(&r) {
+                out.push_str(&format!("\x1b[{};1H{style}{}▎{reset}", r + 1, fg(p.note)));
+            }
         }
     }
 
@@ -144,8 +157,7 @@ impl Chrome<'_> {
                 (_, Some(i)) => {
                     let mark = if i == list.current { "•" } else { " " };
                     let label = format!(" {mark} {}", term::printable(&list.labels[i]));
-                    let max = content.saturating_sub(1);
-                    let label = if term::width(&label) > max { term::fit(&label, max.saturating_sub(1)).0 + "…" } else { label };
+                    let label = clip(&label, content.saturating_sub(1));
                     let style = match (i == list.sel, i == list.shown) {
                         (true, shown) => format!("{}{}{}", if shown { "\x1b[1m" } else { "" }, bg(p.selection_bg), fg(p.fg_bright)),
                         (false, true) => format!("\x1b[1m{}", fg(p.fg_bright)),
@@ -160,6 +172,103 @@ impl Chrome<'_> {
             out.push_str(&format!("\x1b[{};1H{reset}{style}{text}{}{reset}{}{edge}{reset}", r + 1, " ".repeat(pad), fg(p.border)));
         }
     }
+
+    fn notes(&self, at: usize, out: &mut String) {
+        let (width, edge) = self.notes_area();
+        let p = &self.palette;
+        let reset = p.reset();
+        let title = match self.app.notes.list.len() {
+            0 => "No notes".into(),
+            n => format!("Notes ({n})"),
+        };
+        let title = NoteLine { note: None, spans: vec![(p.fg_bright, title)] };
+        let lines = self.note_lines(at);
+        for r in 0..view_rows(self.rows) {
+            let line = if r == 1 { Some(&title) } else { self.note_line(&lines, r) };
+            let on = line.is_some_and(|l| l.note == Some(at));
+            let ground = if on { bg(p.selection_bg) } else { String::new() };
+            let mark = if on { format!("{}▌ ", fg(p.note)) } else { "  ".into() };
+            let bold = if r == 1 { "\x1b[1m" } else { "" };
+            let spans = line.map_or(&[][..], |l| &l.spans);
+            let text: String = spans.iter().map(|(ink, t)| format!("{}{t}", fg(*ink))).collect();
+            let pad = width.saturating_sub(2 + spans.iter().map(|s| term::width(&s.1)).sum::<usize>());
+            out.push_str(&format!("\x1b[{};1H{reset}{ground}{mark}{bold}{text}{}{reset}{}{edge}{reset}", r + 1, " ".repeat(pad), fg(p.border)));
+        }
+    }
+
+    fn notes_area(&self) -> (usize, &'static str) {
+        if self.app.covered() { (usize::from(self.cols), "") } else { (usize::from(self.img_col).saturating_sub(1), "│") }
+    }
+
+    fn note_lines(&self, at: usize) -> Vec<NoteLine> {
+        let p = &self.palette;
+        let width = self.notes_area().0.saturating_sub(3).max(1);
+        let mut lines = vec![];
+        for (i, n) in self.app.notes.list.iter().enumerate() {
+            let mut add = |spans| lines.push(NoteLine { note: Some(i), spans });
+            let place = term::printable(&n.place());
+            // Keep the end, which has the line numbers.
+            let place = if term::width(&place) > width { format!("…{}", tail(&place, width - 1).0) } else { place };
+            add(vec![(p.fg_muted, place)]);
+            // The quote shows only when the page can't show the words.
+            if self.app.covered() || !self.app.noted.iter().any(|m| m.note == i && m.words) {
+                let quote = term::printable(&n.quote.split_whitespace().collect::<Vec<_>>().join(" "));
+                add(vec![(p.border, "│ ".into()), (p.fg_muted, clip(&quote, width.saturating_sub(2)))]);
+            }
+            let mut text = wrap(&term::printable(&n.text), width);
+            if i != at && text.len() > 2 {
+                text.truncate(2);
+                text[1] = term::fit(&text[1], width - 1).0 + "…";
+            }
+            let ink = if i == at { p.fg_bright } else { p.fg };
+            for l in text {
+                add(vec![(ink, l)]);
+            }
+            lines.push(NoteLine::default());
+        }
+        lines.pop();
+        lines
+    }
+
+    fn note_line<'a>(&self, lines: &'a [NoteLine], r: usize) -> Option<&'a NoteLine> {
+        lines.get(r.checked_sub(app::TOC_HEADER as usize)? + self.app.note_top)
+    }
+
+    /// The note that row `r` of the list shows, counted from 0.
+    pub fn note_at(&self, r: usize) -> Option<usize> {
+        self.note_line(&self.note_lines(self.app.note_list?), r)?.note
+    }
+
+    /// The first line of the list to show, moved no more than it takes to show all of the selected note.
+    pub fn notes_top(&self) -> usize {
+        let lines = self.app.note_list.map_or_else(Vec::new, |at| self.note_lines(at));
+        let on = |l: &NoteLine| l.note.is_some() && l.note == self.app.note_list;
+        let (start, end) = (lines.iter().position(on).unwrap_or(0), lines.iter().rposition(on).map_or(0, |i| i + 1));
+        let rows = view_rows(self.rows).saturating_sub(app::TOC_HEADER as usize);
+        self.app.note_top.max(end.saturating_sub(rows)).min(start).min(lines.len().saturating_sub(rows))
+    }
+}
+
+#[derive(Default)]
+struct NoteLine {
+    /// None between two notes.
+    note: Option<usize>,
+    spans: Vec<(Rgb, String)>,
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if term::width(text) > max { term::fit(text, max.saturating_sub(1)).0 + "…" } else { text.into() }
+}
+
+/// The end of `text` that fits in `max` columns, and its width: a long note scrolls as it is typed.
+fn tail(text: &str, max: usize) -> (String, usize) {
+    let mut w = 0;
+    let from = text.char_indices().rev().take_while(|(_, c)| {
+        w += term::width(c.encode_utf8(&mut [0; 4]));
+        w <= max
+    });
+    let cut = &text[from.last().map_or(text.len(), |(i, _)| i)..];
+    (cut.to_string(), term::width(cut))
 }
 
 /// The rows above the status row, which the page or a screen over it fills.
@@ -403,6 +512,7 @@ mod tests {
     use super::*;
     use crate::term::Key;
     use crate::theme::{self, Rgb};
+    use crate::viewer::notes::Note;
 
     fn dark() -> Palette {
         theme::builtin("github-dark").unwrap().palette
@@ -511,6 +621,57 @@ mod tests {
         let mut out = String::new();
         Chrome { app: &app, name: "a.md", cols: 80, rows: 10, img_col: 26, palette: dark() }.draw(&mut out);
         out
+    }
+
+    fn placed(note: usize) -> app::Placed {
+        app::Placed { note, top: 0, bottom: 0, words: true }
+    }
+
+    fn with_notes(texts: &[&str], at: usize) -> App {
+        let mut app = App::default();
+        (app.note_list, app.noted) = (Some(at), vec![placed(0)]);
+        for (i, text) in texts.iter().enumerate() {
+            let on = crate::render::engine::Noted { lines: (i as u32 + 1, i as u32 + 1), ..Default::default() };
+            app.notes.begin(Note { file: "a/long/way/down/plan.md".into(), quote: "Use\nRedis".into(), on, ..Note::default() }, "");
+            app.notes.save(text);
+        }
+        app
+    }
+
+    fn notes_chrome(app: &App, cols: u16, img_col: u16) -> Chrome<'_> {
+        Chrome { app, name: "a.md", cols, rows: 14, img_col, palette: dark() }
+    }
+
+    fn note_rows(c: &Chrome) -> Vec<String> {
+        let mut out = String::new();
+        c.draw(&mut out);
+        (1..14).map(|r| sidebar_line(&out, r).trim_end().to_string()).collect()
+    }
+
+    #[test]
+    fn the_notes_panel_quotes_only_what_the_page_does_not_show() {
+        let mut app = with_notes(&["one two three four five six seven eight nine", "elsewhere"], 1);
+        let c = notes_chrome(&app, 60, 24);
+        let pad = |s: &str| format!("{s:<23}│");
+        let want = ["", "  Notes (2)", "", "  …/way/down/plan.md:1", "  one two three four", "  five six seven eigh…", "", "▌ …/way/down/plan.md:2", "▌ │ Use Redis", "▌ elsewhere", "", "", ""];
+        assert_eq!(note_rows(&c), want.map(pad));
+        assert_eq!([0, 2, 3, 5, 6, 9, 10].map(|r| c.note_at(r)), [None, None, Some(0), Some(0), None, Some(1), None]);
+        app.notes_cover = true;
+        let rows = note_rows(&notes_chrome(&app, 40, 0));
+        assert_eq!(rows[3..8], ["  a/long/way/down/plan.md:1", "  │ Use Redis", "  one two three four five six seven", "  eight nine", ""]);
+    }
+
+    #[test]
+    fn the_notes_panel_scrolls_no_further_than_the_selected_note() {
+        let mut app = with_notes(&["x"; 8], 0);
+        app.noted = (0..8).map(placed).collect();
+        let mut to = |at| {
+            app.note_list = Some(at);
+            app.note_top = notes_chrome(&app, 60, 24).notes_top();
+            app.note_top
+        };
+        // Ten lines show, and a note and the space after it take three.
+        assert_eq!([0, 2, 3, 4, 3, 2, 7, 5, 0].map(&mut to), [0, 0, 1, 4, 4, 4, 13, 13, 0]);
     }
 
     fn edges(entries: usize, offset: u32) -> Vec<String> {

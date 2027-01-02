@@ -6,7 +6,7 @@ use crate::config;
 
 impl Viewer {
     pub(super) fn check(&mut self) {
-        let covered = self.app.help || self.listing;
+        let covered = self.app.covered() || self.listing;
         assert!(!covered || self.cache.resident() == 0, "tiles went out under a screen that covers the page");
         self.cache.check_sums();
         assert!(self.path.is_empty(), "a glide that never ran left its tiles behind");
@@ -24,8 +24,8 @@ impl Viewer {
         assert!(!self.theme_stale() || self.app.themes.is_some() || !self.shown.told(), "the page has an old theme");
         let cell = live_cell_px(self.live_cell, self.size).unwrap_or_else(|| self.probe.cell_px(self.size, self.display));
         assert_eq!((self.cell_w, self.cell_h), cell, "an old cell size");
-        let toc = self.app.toc_cols(self.size.cols);
-        assert_eq!((self.img_col, self.img_cols), (toc, self.size.cols.saturating_sub(toc).max(1)), "the page and the contents panel overlap");
+        let toc = self.app.panel_cols(self.size.cols);
+        assert_eq!((self.img_col, self.img_cols), (toc, self.size.cols.saturating_sub(toc).max(1)), "the page and the side panel overlap");
         assert_eq!(self.engine.frame(), self.frame(f64::from(u32::from(self.img_cols) * self.cell_w) / self.scale), "the page is laid out for another size");
         let now = self.engine.layout();
         assert!(now.height == self.layout.height && now.headings == self.layout.headings, "the page was laid out again but not measured");
@@ -36,6 +36,14 @@ impl Viewer {
             assert_eq!(self.app.matches, self.match_rows(), "the match counter counts other matches");
             assert!(self.app.current < self.matches.len().max(1), "the current match is gone");
         }
+        assert!(self.app.note_list.is_some() || self.notes_from.is_none(), "a place to go back to from a closed notes list");
+        assert!(self.app.note_list.is_none_or(|at| at < self.app.notes.list.len().max(1)), "the notes list is on a note that is gone");
+        assert_eq!(self.app.selected, self.engine.has_selection(), "the hints for a selection that isn't there");
+        let noted = self.app.noted.clone();
+        self.place_notes();
+        assert_eq!(self.app.noted, noted, "notes marked in the contents where an old layout had them");
+        let file = self.note_file();
+        assert_eq!(self.engine.noted_extents().len(), self.app.notes.on(&file).count(), "a mark for a note that is gone, or none for a new one");
         if covered {
             return;
         }

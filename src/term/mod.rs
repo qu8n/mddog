@@ -477,6 +477,10 @@ pub const CLEAR: &str = "\x1b[H\x1b[J";
 pub const SYNC_BEGIN: &str = "\x1b[?2026h";
 pub const SYNC_END: &str = "\x1b[?2026l";
 
+/// Has the terminal mark pasted text, so a line break in it isn't Enter.
+pub const PASTE_ON: &str = "\x1b[?2004h";
+pub const PASTE_OFF: &str = "\x1b[?2004l";
+
 /// The alternate screen, cleared, with no line wrap and no cursor, and mouse and key reports on. With `title` it
 /// saves the window title, which `title` then changes.
 pub fn enter(pixel_mouse: bool, title: bool) -> String {
@@ -485,7 +489,7 @@ pub fn enter(pixel_mouse: bool, title: bool) -> String {
 
 /// Undoes `enter`. Rex keeps no saved titles, so an empty title first gives it back its own.
 pub fn leave(title: bool) -> String {
-    format!("{MOUSE_OFF}{KEYS_OFF}{SCHEME_OFF}\x1b[0m\x1b[2J\x1b[?25h\x1b[?7h\x1b[?1049l{}", if title { "\x1b]2;\x1b\\\x1b[23;0t" } else { "" })
+    format!("{PASTE_OFF}{MOUSE_OFF}{KEYS_OFF}{SCHEME_OFF}\x1b[0m\x1b[2J\x1b[?25h\x1b[?7h\x1b[?1049l{}", if title { "\x1b]2;\x1b\\\x1b[23;0t" } else { "" })
 }
 
 /// Sets the window title, which terminals such as Rex show on the tab.
@@ -644,6 +648,8 @@ pub enum Key {
     Mouse(Click, u16, u16),
     /// Cmd-C, sent only by terminals that took the kitty keyboard push.
     Copy,
+    /// Pasted text starts, or ends. Sent only after `PASTE_ON`.
+    Paste(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -769,6 +775,8 @@ pub fn parse_input(buf: &mut Vec<u8>, flush_esc: bool) -> Vec<Input> {
                     (b'~', "6") => keys.push(Input::Key(Key::PageDown)),
                     (b'~', "1" | "7") => keys.push(Input::Key(Key::Home)),
                     (b'~', "4" | "8") => keys.push(Input::Key(Key::End)),
+                    (b'~', "200") => keys.push(Input::Key(Key::Paste(true))),
+                    (b'~', "201") => keys.push(Input::Key(Key::Paste(false))),
                     (b'u', p) => keys.extend(csi_u(p).map(Input::Key)),
                     (b'n', p) => keys.extend(scheme(p).map(Input::Scheme)),
                     (b't', p) => keys.extend(cell_reply(p).map(Input::Cell)),

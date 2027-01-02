@@ -7,6 +7,7 @@ mod kitty_order;
 mod labels;
 mod link;
 pub mod loading;
+pub mod notes;
 pub mod picker;
 pub mod position;
 pub mod preview;

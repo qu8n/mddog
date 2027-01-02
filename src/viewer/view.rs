@@ -1,3 +1,4 @@
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -5,7 +6,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
 
 use super::Event;
-use super::app::{self, Action, App, Heading, OnClick};
+use super::app::{self, Action, App, Change, Heading, OnClick, Picking};
 use super::cache::{Batch, Cache, Pixels, View};
 use super::chrome::{self, Chrome};
 use super::clipboard;
@@ -13,6 +14,7 @@ use super::keys::Cmd;
 use super::kitty_order;
 use super::link::{self, Link};
 use super::loading::Loader;
+use super::notes::Note;
 use super::picker::{self, Area, Pick, Picker};
 use super::position;
 use super::preview::{self, Preview};
@@ -288,6 +290,8 @@ struct Visit {
 enum Land {
     Heading(String),
     Line(u32),
+    /// The note gone to last.
+    Note,
 }
 
 /// Where a page was, in its content rather than its rows, so a new layout can come back to it.
@@ -379,6 +383,8 @@ pub struct Viewer {
     future: Vec<Visit>,
     /// Where `render_doc` puts the page instead of the top.
     restore_at: Option<Place>,
+    /// Where the page was when the notes list opened. None at the top.
+    notes_from: Option<position::Anchor>,
     /// Where `render_doc` scrolls to on a page opened by a link.
     land_on: Option<Land>,
     /// The running glide and the position it last drew.
@@ -396,6 +402,7 @@ pub struct Viewer {
     cell_moved: bool,
     /// When to ask for the scheme again, after a start with no background answer.
     scheme_due: Option<Instant>,
+    pastes_marked: bool,
 }
 
 pub fn run(file: PathBuf, stdin: bool) -> i32 {
@@ -410,6 +417,10 @@ fn quits(input: &[u8]) -> bool {
 /// Starts with the list of Markdown files under `root` instead of a file.
 pub fn browse(root: PathBuf) -> i32 {
     start(PathBuf::new(), false, Some(root))
+}
+
+fn page_name(file: &Path, stdin: bool) -> String {
+    if stdin { "standard input".into() } else { file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()) }
 }
 
 fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
@@ -483,7 +494,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     // Pixel mouse reports wait for the probe to say the terminal has them.
     tty.write(term::enter(false, config::get().sets_title()).as_bytes());
     let mut shown = Shown::new(&config::get().themes);
-    let name = if stdin { "standard input".to_string() } else { file.file_name().map_or_else(|| file.display().to_string(), |n| n.to_string_lossy().into_owned()) };
+    let name = page_name(&file, stdin);
     let loader = match picker.as_mut() {
         Some(p) => {
             // The list shows before the engine starts, so it is up at once.
@@ -604,6 +615,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         live_cell: None,
         cell_moved: false,
         scheme_due,
+        pastes_marked: false,
         resize: app::Debounce::default(),
         quit: false,
         opened: picker.is_none(),
@@ -617,6 +629,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         history: Vec::new(),
         future: Vec::new(),
         restore_at: None,
+        notes_from: None,
         land_on: None,
     };
     let mut leftover = leftover;
@@ -628,8 +641,9 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         p.start_threads(leftover);
         p.event_loop();
         p.shutdown();
+        let code = p.print_notes();
         std::mem::forget(p);
-        return 0;
+        return code;
     }
     let first = loop {
         match worker_rx.recv_timeout(Duration::from_millis(50)) {
@@ -674,8 +688,9 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     p.start_threads(leftover);
     p.event_loop();
     p.shutdown();
+    let code = p.print_notes();
     std::mem::forget(p);
-    0
+    code
 }
 
 impl Viewer {
@@ -780,6 +795,7 @@ impl Viewer {
                     self.ask_scheme();
                 }
             }
+            self.mark_pastes();
             self.tick();
             // The page moved or changed under a still pointer, so what it hovers may have changed.
             // The hit test runs after the frame went out, and not at all during a glide. It comes after `tick`, which draws a glide's last frame.
@@ -912,7 +928,7 @@ impl Viewer {
                         self.listing = false;
                         self.report();
                         self.end_preview();
-                        if !self.page_stale && !self.theme_stale() && self.app.toc_cols(self.size.cols) == self.img_col {
+                        if !self.page_stale && !self.theme_stale() && self.app.panel_cols(self.size.cols) == self.img_col {
                             return true;
                         }
                         self.rerender_keep();
@@ -945,12 +961,16 @@ impl Viewer {
                     }
                     Key::WheelUp(x, y) | Key::WheelDown(x, y) => {
                         let (col, row) = self.spot(x, y).cell;
-                        if self.region((col, row)) == Region::Sidebar && self.app.themes.is_some() && !self.app.help && !self.app.expanded {
+                        if self.region((col, row)) == Region::Sidebar && self.app.note_list.is_some() && !self.app.covered() && !self.app.expanded {
+                            let actions = self.app.note_step(matches!(k, Key::WheelDown(..)));
+                            return self.act_all(actions);
+                        }
+                        if self.region((col, row)) == Region::Sidebar && self.app.themes.is_some() && !self.app.covered() && !self.app.expanded {
                             let actions = self.app.theme_wheel(matches!(k, Key::WheelDown(..)));
                             return self.act_all(actions);
                         }
                         if self.region((col, row)) == Region::Sidebar
-                            && !self.app.help
+                            && !self.app.covered()
                             && !self.app.expanded
                             && let Some(actions) = self.app.toc_wheel(matches!(k, Key::WheelDown(..)))
                         {
@@ -1032,6 +1052,18 @@ impl Viewer {
             Action::Current(i) => {
                 let rects = self.engine.search_current(i);
                 self.invalidate(&rects);
+                // A selection from before the search would take the note meant for the match.
+                match self.app.picking {
+                    Picking::Off | Picking::Rows => {
+                        self.app.picking = Picking::Off;
+                        self.select(Select::Clear);
+                    }
+                    Picking::Cursor | Picking::Text => {
+                        self.app.picking = Picking::Text;
+                        self.select(Select::Match);
+                        self.draw_chrome();
+                    }
+                }
                 if let Some(r) = rects.last() {
                     trace::log(format_args!("match {i}/{} rect={:.1},{:.1},{:.1},{:.1}", self.matches.len(), r[0], r[1], r[2], r[3]));
                 }
@@ -1051,7 +1083,7 @@ impl Viewer {
                 if !self.resize_in_place() {
                     self.rerender_keep();
                 }
-                false
+                true
             }
             Action::ToggleWrap | Action::ToggleGutter => {
                 self.engine.lay_out(Frame { wrap: self.app.wrap, gutter: self.app.gutter, ..self.engine.frame() });
@@ -1086,6 +1118,49 @@ impl Viewer {
             }
             Action::CopySelection => {
                 self.copy_selection();
+                false
+            }
+            Action::Selection(change) => self.change_selection(change),
+            Action::AddNote => self.add_note(),
+            Action::NoteSaved => {
+                // Rows stay selected, so the next note is one step away.
+                if self.app.picking != Picking::Rows {
+                    self.app.picking = Picking::Off;
+                    self.select(Select::Clear);
+                }
+                self.app.note_list = self.app.note_list.map(|_| self.app.notes.last);
+                self.sync_notes();
+                self.copy_text(&self.app.notes.markdown());
+                let place = self.app.notes.list[self.app.notes.last].place();
+                self.notify(&format!("Saved the note on {place}. Copied {}", self.app.notes.count()));
+                self.show_note();
+                true
+            }
+            Action::NotesChanged(what) => {
+                self.sync_notes();
+                if !self.app.notes.list.is_empty() {
+                    self.copy_text(&self.app.notes.markdown());
+                }
+                self.notify(&what);
+                self.show_note();
+                true
+            }
+            Action::OpenNotes => {
+                self.open_notes();
+                true
+            }
+            Action::CloseNotes => {
+                self.close_notes();
+                true
+            }
+            Action::ShowNote => {
+                self.show_note();
+                true
+            }
+            Action::GoToNote(at) => self.go_to_note(at),
+            Action::CopyNotes => {
+                self.copy_text(&self.app.notes.markdown());
+                self.notify(&format!("Copied {}", self.app.notes.count()));
                 false
             }
             Action::Suspend => {
@@ -1242,7 +1317,7 @@ impl Viewer {
         let rows = self.viewport_rows() as u16;
         let grid = self.grid();
         match click {
-            Click::Move if self.app.themes.is_some() && !self.app.help && !self.app.expanded && self.region(spot.cell) == Region::Sidebar => {
+            Click::Move if self.app.themes.is_some() && !self.app.covered() && !self.app.expanded && self.region(spot.cell) == Region::Sidebar => {
                 self.hover(spot);
                 let actions = self.app.theme_hover(u32::from(row) - 1);
                 self.act_all(actions)
@@ -1286,6 +1361,11 @@ impl Viewer {
                     let actions = self.app.press(bind);
                     return self.act_all(actions);
                 }
+                if self.app.note_list.is_some() && (region == Region::Sidebar || self.app.covered()) {
+                    let Some(at) = self.chrome().note_at(usize::from(row) - 1) else { return false };
+                    let actions = self.app.pick_note(at);
+                    return self.act_all(actions);
+                }
                 if self.app.themes.is_some() && region == Region::Sidebar {
                     let actions = self.app.theme_click(u32::from(row) - 1);
                     return self.act_all(actions);
@@ -1310,7 +1390,7 @@ impl Viewer {
                 self.last_press = (!double).then(|| (Instant::now(), col, row));
                 self.drag = Some(Drag { from: spot, at: spot, moved: double });
                 if double {
-                    return self.select(Select::Word(x, y));
+                    return self.select_with_mouse(Select::Word(x, y));
                 }
                 false
             }
@@ -1347,7 +1427,7 @@ impl Viewer {
                 let forward = order(at) >= order(d.from);
                 let (ax, ay) = grid.point(d.from, if forward { 0.0 } else { 1.0 });
                 let (fx, fy) = grid.point(at, if forward { 1.0 } else { 0.0 });
-                self.select(Select::Range(ax, ay, fx, fy))
+                self.select_with_mouse(Select::Range(ax, ay, fx, fy))
             }
             Click::Release => {
                 if self.drag.is_none() {
@@ -1366,6 +1446,14 @@ impl Viewer {
                 self.click_at(x, y) | cleared
             }
         }
+    }
+
+    fn select_with_mouse(&mut self, sel: Select) -> bool {
+        if self.app.picking == Picking::Cursor {
+            self.app.picking = Picking::Text;
+            self.draw_chrome();
+        }
+        self.select(sel)
     }
 
     fn click_at(&mut self, x: f64, y: f64) -> bool {
@@ -1412,6 +1500,208 @@ impl Viewer {
         link::by_terminal().then(|| link::open_click(&self.link_terminal())).flatten()
     }
 
+    fn change_selection(&mut self, change: Change) -> bool {
+        let top = self.view_css().0;
+        let lost = !self.engine.has_selection() || self.app.picking == Picking::Cursor && !self.selection_shows();
+        let select = match change {
+            Change::Stop => {
+                self.select(Select::Clear);
+                return true;
+            }
+            Change::Match => Select::Match,
+            Change::Go(_) | Change::SwapEnds | Change::Text if lost => {
+                self.app.picking = Picking::Cursor;
+                Select::Cursor(top)
+            }
+            _ if lost && change != Change::Cursor => Select::RowBelow(top),
+            Change::Rows => Select::WholeRows,
+            Change::Cursor => Select::Cursor(top),
+            Change::Text => {
+                self.app.picking = Picking::Text;
+                self.draw_chrome();
+                return true;
+            }
+            Change::Go(m) if self.app.picking == Picking::Cursor => Select::Move(m),
+            Change::Go(m) => Select::Extend(m),
+            Change::SwapEnds => Select::SwapEnds,
+            Change::Word => Select::CursorWord,
+            Change::Next => Select::NextRow,
+            Change::Prev => Select::PrevRow,
+            Change::ExtendDown => Select::ExtendDown,
+            Change::ExtendUp => Select::ExtendUp,
+        };
+        let changed = self.select(select);
+        let Some((top, height)) = self.engine.selection_extent() else {
+            self.app.picking = Picking::Off;
+            self.notify("Nothing to select on this page");
+            return changed;
+        };
+        let (first, last) = (self.row_of(top), self.row_of(top + height));
+        let actions = if matches!(change, Change::ExtendDown | Change::ExtendUp | Change::Go(_) | Change::SwapEnds) {
+            let end = if self.engine.selects_up() { first } else { last };
+            self.app.reveal(end, end)
+        } else {
+            self.app.reveal(first, last)
+        };
+        self.act_all(actions) | changed | matches!(change, Change::Rows | Change::Cursor)
+    }
+
+    fn selection_shows(&self) -> bool {
+        self.engine.selection_extent().is_some_and(|(top, height)| self.app.visible_row(self.row_of(top)) || self.app.visible_row(self.row_of(top + height)))
+    }
+
+    fn add_note(&mut self) -> bool {
+        let Some(on) = self.engine.selected() else {
+            self.app.picking = Picking::Rows;
+            let shown = self.change_selection(Change::Rows);
+            if self.app.picking == Picking::Rows {
+                self.notify("Selected the first row in view");
+            }
+            return shown;
+        };
+        let path = std::fs::canonicalize(&self.file).unwrap_or_else(|_| self.file.clone());
+        let note = Note { file: self.note_file(), path, code: self.code, stdin: self.stdin, quote: self.engine.selection_quote(), on, ..Note::default() };
+        self.app.start_note(note, &String::from_utf8_lossy(&self.stamp));
+        self.draw_chrome();
+        false
+    }
+
+    fn sync_notes(&mut self) {
+        let file = self.note_file();
+        let rects = self.engine.set_noted(self.app.notes.on(&file).map(|(_, n)| n.on.clone()).collect());
+        let row = f64::from(self.cell_h) / self.scale;
+        self.invalidate(&rects.into_iter().map(|r| [r[0], r[1] - row, r[2], r[3] + 2.0 * row]).collect::<Vec<_>>());
+        self.place_notes();
+        self.stale_hover();
+    }
+
+    fn place_notes(&mut self) {
+        let at = self.engine.noted_extents();
+        if at.is_empty() {
+            self.app.noted.clear();
+            return;
+        }
+        let file = self.note_file();
+        let list: Vec<usize> = self.app.notes.on(&file).map(|(i, _)| i).collect();
+        let placed = |(k, (note, at)): (usize, (usize, Option<(f64, f64)>))| {
+            let (top, h) = at?;
+            Some(app::Placed { note, top: self.row_of(top), bottom: self.row_of(top + h), words: self.engine.noted_words(k) })
+        };
+        self.app.noted = list.into_iter().zip(at).enumerate().filter_map(placed).collect();
+    }
+
+    fn open_notes(&mut self) {
+        self.notes_from = self.anchor();
+        if self.fits() {
+            self.select(Select::Clear);
+        } else {
+            self.fit_page(self.notes_from);
+        }
+        self.show_note();
+    }
+
+    fn close_notes(&mut self) {
+        self.app.note_list = None;
+        let from = self.notes_from.take();
+        if self.fits() {
+            self.settle_at(from, 0);
+        } else {
+            self.fit_page(from);
+        }
+    }
+
+    /// The listed note's place among the notes on this page, while the page shows beside the list.
+    fn listed_here(&self) -> Option<usize> {
+        let at = self.app.note_list.filter(|_| !self.app.covered())?;
+        self.app.notes.on(&self.note_file()).position(|(i, _)| i == at)
+    }
+
+    fn show_note(&mut self) {
+        let Some(at) = self.app.note_list else { return };
+        self.app.note_top = self.chrome().notes_top();
+        if self.app.covered() {
+            return;
+        }
+        self.select(self.listed_here().map_or(Select::Clear, Select::Noted));
+        if let Some(&app::Placed { top, bottom, .. }) = self.app.noted.iter().find(|n| n.note == at) {
+            let actions = self.app.reveal(top, bottom);
+            self.act_all(actions);
+        }
+    }
+
+    fn go_to_note(&mut self, at: usize) -> bool {
+        let Some(note) = self.app.notes.list.get(at).cloned() else { return false };
+        let here = note.file == self.note_file() && note.code == self.code;
+        let bytes = match here {
+            true => Ok(vec![]),
+            false => read_page(&note.path, note.code),
+        };
+        let bytes = match bytes {
+            Ok(b) => b,
+            Err(why) => {
+                self.notify(&why);
+                return false;
+            }
+        };
+        let place = note.place();
+        // A file that changed puts its notes in a new order as it loads, and `last` follows them.
+        self.app.notes.last = at;
+        self.close_notes();
+        if !here {
+            self.open(note.path, bytes, Some(Land::Note), note.code, note.stdin);
+        }
+        let at = self.app.notes.last;
+        let on_page = self.app.notes.on(&note.file).position(|(i, _)| i == at);
+        if let Some(i) = on_page {
+            self.app.picking = Picking::Off;
+            self.select(Select::Noted(i));
+        }
+        let Some(&app::Placed { top, bottom, .. }) = self.app.noted.iter().find(|n| n.note == at) else {
+            self.notify(&format!("Can't find {place} on the page"));
+            return true;
+        };
+        if here && !(self.app.visible_row(top) && self.app.visible_row(bottom)) {
+            self.jump_to(top.saturating_sub(app::MATCH_CONTEXT));
+        }
+        true
+    }
+
+    /// Has the terminal mark pasted text only while the note prompt is open.
+    fn mark_pastes(&mut self) {
+        let on = self.app.notes.draft.is_some();
+        if on != self.pastes_marked {
+            self.pastes_marked = on;
+            self.tty.write(if on { term::PASTE_ON } else { term::PASTE_OFF }.as_bytes());
+            self.tty.flush();
+        }
+    }
+
+    /// The page's file as notes name it: from the current directory, or in full outside it.
+    fn note_file(&self) -> String {
+        if self.stdin {
+            return self.name.clone();
+        }
+        let full = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let file = full(&self.file);
+        let cwd = std::env::current_dir().map(|d| full(&d)).unwrap_or_default();
+        file.strip_prefix(&cwd).unwrap_or(&file).display().to_string()
+    }
+
+    /// Prints the notes, in case the clipboard has moved on. Returns the exit code.
+    fn print_notes(&self) -> i32 {
+        let mut out = std::io::stdout().lock();
+        if self.app.notes.list.is_empty() {
+            return 0;
+        }
+        match out.write_all(self.app.notes.markdown().as_bytes()).and_then(|()| out.flush()) {
+            Ok(()) => 0,
+            Err(e) => {
+                eprintln!("mdd: can't write the notes: {}", crate::error::io(&e));
+                1
+            }
+        }
+    }
+
     fn copy_selection(&mut self) {
         let text = self.engine.selection_text();
         if !text.is_empty() {
@@ -1426,7 +1716,7 @@ impl Viewer {
             return false;
         }
         self.hover_at = Some((spot, self.shown_px()));
-        let page = !(self.app.help || self.app.expanded) && self.region(spot.cell) == Region::Page;
+        let page = !(self.app.covered() || self.app.expanded) && self.region(spot.cell) == Region::Page;
         if !page && !self.hover_page {
             self.set_pointer(DEFAULT_POINTER);
             return false;
@@ -1438,11 +1728,12 @@ impl Viewer {
         let (x, y) = if page { self.grid().point(spot, 0.5) } else { (-1.0, -1.0) };
         let (pointer, rects) = self.engine.hover(x, y);
         let url = if page { self.engine.link(x, y) } else { None };
+        let note = if page && url.is_none() { self.note_under(x, y) } else { None };
         let url = url.map(|u| match self.terminal_click() {
             Some(click) if matches!(Link::of(&u), Some(Link::Open(_))) => format!("{click} opens {u}"),
             _ => u,
         });
-        if self.app.set_link_url(url) {
+        if self.app.set_link_url(url.or(note)) {
             self.draw_chrome();
         }
         self.set_pointer(match pointer {
@@ -1455,6 +1746,11 @@ impl Viewer {
         }
         self.invalidate(&rects);
         true
+    }
+
+    fn note_under(&self, x: f64, y: f64) -> Option<String> {
+        let i = self.engine.noted_under(x, y)?;
+        self.app.notes.on(&self.note_file()).nth(i).map(|(_, n)| format!("Note: {}", n.text))
     }
 
     /// The page may have changed under the pointer, so the event loop hit-tests its last spot again.
@@ -1562,7 +1858,15 @@ impl Viewer {
         // A box is as tall as its line, so it can reach a little past the text that changed.
         let row = f64::from(self.cell_h) / self.scale;
         let rects: Vec<Rect> = self.engine.reselect(sel).into_iter().map(|r| [r[0], r[1] - row, r[2], r[3] + 2.0 * row]).collect();
+        self.mark_selected();
         self.redraw(&rects)
+    }
+
+    fn mark_selected(&mut self) {
+        let on = self.engine.has_selection();
+        if std::mem::replace(&mut self.app.selected, on) != on && !self.app.covered() {
+            self.draw_chrome();
+        }
     }
 
     fn set_matches(&mut self, m: Vec<(f64, f64)>) {
@@ -1738,10 +2042,22 @@ impl Viewer {
         !std::ptr::eq(self.shown.theme(), self.theme)
     }
 
+    /// Whether the page is laid out for the theme and the panel that should show now.
+    fn fits(&self) -> bool {
+        !self.theme_stale() && self.app.panel_cols(self.size.cols) == self.img_col
+    }
+
     fn refit(&mut self) {
-        if !self.theme_stale() && self.app.toc_cols(self.size.cols) == self.img_col {
+        if self.fits() {
             self.draw_chrome();
         } else {
+            self.rerender_keep();
+        }
+    }
+
+    fn fit_page(&mut self, at: Option<position::Anchor>) {
+        if !self.lay_out_at(at) {
+            self.restore_at = Some(Place { view: at, history: self.history_anchors(), src: self.src.clone() });
             self.rerender_keep();
         }
     }
@@ -1772,7 +2088,7 @@ impl Viewer {
     /// Waits for the page with a free status row.
     fn note_unknown_keys(&mut self) {
         let a = &self.app;
-        if !self.unknown_keys_due || self.listing || a.notice.is_some() || a.prompt.is_some() || a.help || a.expanded || a.themes.is_some() {
+        if !self.unknown_keys_due || self.listing || a.notice.is_some() || a.prompt.is_some() || a.help || a.note_list.is_some() || a.expanded || a.themes.is_some() {
             return;
         }
         self.unknown_keys_due = false;
@@ -1818,11 +2134,18 @@ impl Viewer {
         self.stamp = bytes;
         self.loaded = true;
         self.src = src;
+        if !self.app.notes.is_empty() {
+            let file = self.note_file();
+            self.app.follow_notes(&file, &String::from_utf8_lossy(&self.stamp));
+            self.sync_notes();
+        }
         let line = position::line_map(&old_src, &self.src);
         let landing = self.land_on.take().and_then(|land| self.land_y(&land)).map_or(0, |y| self.px_of(y));
-        self.settle_at(anchor.map(|a| position::Anchor { line: line(a.line), offset: a.offset }), landing);
+        let moved = |a: position::Anchor| position::Anchor { line: line(a.line), offset: a.offset };
+        self.notes_from = self.notes_from.map(moved);
+        self.settle_at(anchor.map(moved), landing);
         self.restore_history(&history, line);
-        if self.app.toc_cols(self.size.cols) != toc {
+        if self.app.panel_cols(self.size.cols) != toc {
             self.rerender_keep();
             return;
         }
@@ -1893,11 +2216,12 @@ impl Viewer {
         Frame { width, max_width: f64::from(config::get().max_width.px(self.cell_w)) / self.scale, scale: self.scale, wrap: self.app.wrap, gutter: self.app.gutter, line_shift: u32::from(self.code) }
     }
 
-    /// Takes the terminal's size and returns the TOC width and the page width in CSS pixels.
+    /// Takes the terminal's size and returns the side panel's width and the page width in CSS pixels.
     fn fit(&mut self) -> (u16, f64) {
         let before = (self.size, self.img_col);
         self.take_size();
-        let toc = self.app.toc_cols(self.size.cols);
+        let toc = self.app.panel_cols(self.size.cols);
+        self.app.notes_cover = app::notes_width(self.size.cols) == 0;
         self.img_col = toc;
         self.img_cols = self.size.cols.saturating_sub(toc).max(1);
         // Some terminals draw the old text over the new tiles, or keep it at rows the status row left.
@@ -1909,25 +2233,29 @@ impl Viewer {
     /// when only a reload gives the right result: the file changed, the light or dark setting changed
     /// under a light and dark theme pair, a diagram is expanded, or a click or a selection changed the page.
     fn resize_in_place(&mut self) -> bool {
-        if self.app.expanded || self.touched || self.theme_stale() || !self.loaded || self.engine.has_selection() {
+        // What the notes list selected comes back with the new layout.
+        let changed = self.touched || self.engine.has_selection();
+        (!changed || self.app.note_list.is_some()) && self.lay_out_at(self.anchor())
+    }
+
+    /// Lays the loaded page out with `at` at the top, for the caller to show. False when only a reload can.
+    fn lay_out_at(&mut self, at: Option<position::Anchor>) -> bool {
+        if self.app.expanded || self.theme_stale() || !self.loaded {
             return false;
         }
         if self.live() && read_page(&self.file, self.code).ok().is_none_or(|b| b != self.stamp) {
             return false;
         }
-        let anchor = self.anchor();
         let history = self.history_anchors();
         let (toc, css_width) = self.fit();
         self.engine.lay_out(self.frame(css_width));
         self.measure();
         self.stale_hover();
-        self.settle_at(anchor, 0);
+        self.settle_at(at, 0);
         self.restore_history(&history, |l| l);
-        if self.app.toc_cols(self.size.cols) != toc {
+        if self.app.panel_cols(self.size.cols) != toc {
             self.rerender_keep();
-            return true;
         }
-        self.show();
         true
     }
 
@@ -1939,8 +2267,14 @@ impl Viewer {
         }
         self.phase = scroll_px % self.cell_h;
         let headings: Vec<Heading> = self.layout.headings.iter().map(|(l, t, y)| Heading { level: *l, title: t.clone(), row: self.row_of(*y) }).collect();
+        self.place_notes();
         self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.phase).div_ceil(self.cell_h), scroll_px / self.cell_h, &headings);
         self.rerun_search();
+        if let Some(i) = self.listed_here() {
+            self.engine.reselect(Select::Noted(i));
+            self.app.selected = self.engine.has_selection();
+        }
+        self.app.note_top = self.chrome().notes_top();
         self.retile();
     }
 
@@ -1958,6 +2292,7 @@ impl Viewer {
             self.targets.clear();
             self.engine.set_labels(&[], 0.0, 0.0);
         }
+        self.app.selected = self.engine.has_selection();
         self.layout = self.engine.layout();
         self.doc_px = (self.layout.height * self.scale).ceil() as u32;
         if trace::enabled() {
@@ -1993,7 +2328,7 @@ impl Viewer {
     fn show(&mut self) {
         // Rex gives a block opened from its CLI a stand-in size until a window shows it, then stretches the images
         // placed by then over the same cells. The page waits for the real size, and the loading skeleton stays.
-        if self.probe.rex() && self.size.unknown(true) && !self.listing && !self.app.help {
+        if self.probe.rex() && self.size.unknown(true) && !self.listing && !self.app.covered() {
             return;
         }
         let t0 = Instant::now();
@@ -2022,15 +2357,19 @@ impl Viewer {
             frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
             self.linked.clear();
         }
-        let todo = if self.app.help { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
+        let todo = if self.app.covered() { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
         self.cache.free_stale(&mut frees);
-        if self.app.help {
+        if self.app.covered() {
             drop(loader);
             let mut out = frees;
             self.cache.free_all(&mut out);
             self.draw_links(&mut out, false);
-            self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows, &self.app.keys));
-            chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette, &self.app.keys);
+            if self.app.note_list.is_some() {
+                out.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
+            } else {
+                self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows, &self.app.keys));
+                chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette, &self.app.keys);
+            }
             self.needs_clear = true;
             self.chrome_into(&mut out);
             if self.probe.sync {
@@ -2168,7 +2507,7 @@ impl Viewer {
 
     /// Writes the link cells that frames left out while the page moved, once it rests.
     fn relink(&mut self) {
-        if self.app.help || self.listing || self.loader.is_some() {
+        if self.app.covered() || self.listing || self.loader.is_some() {
             return;
         }
         let mut out = String::new();
@@ -2207,8 +2546,9 @@ impl Viewer {
         if let Some(version) = self.probe.kitty() {
             let panel = kitty_order::Panel::Chrome { status: self.size.rows };
             kitty_order::reorder(out, from, version, panel);
-            if let Some(typed) = self.app.prompt.as_deref().map(term::printable).filter(|t| term::width(t) + 3 <= usize::from(self.size.cols) / 2) {
-                out.push_str(&format!("\x1b[{};{}H", self.size.rows, 3 + kitty_order::caret(&typed, panel)));
+            let label = term::width(&self.app.prompt_label());
+            if let Some(typed) = self.app.prompt.as_deref().map(term::printable).filter(|t| term::width(t) + label < usize::from(self.size.cols) / 2) {
+                out.push_str(&format!("\x1b[{};{}H", self.size.rows, label + 1 + kitty_order::caret(&typed, panel)));
             }
         }
     }
@@ -2266,7 +2606,7 @@ impl Viewer {
 
     fn tick(&mut self) {
         if let Some((g, last)) = self.glide {
-            if self.app.help || self.listing {
+            if self.app.covered() || self.listing {
                 self.glide = None;
             } else {
                 let (px, done) = g.at(Instant::now());
@@ -2301,8 +2641,12 @@ impl Viewer {
             if !self.opened {
                 self.take_size();
                 self.show();
-            } else if !self.resize_in_place() {
-                self.rerender_keep();
+            } else {
+                if !self.resize_in_place() {
+                    self.rerender_keep();
+                }
+                self.show_note();
+                self.show();
             }
             self.ask_scheme();
         }
@@ -2329,7 +2673,7 @@ impl Viewer {
     }
 
     fn prefetch_target(&self) -> Option<usize> {
-        if self.app.help || self.listing || self.glide.is_some() {
+        if self.app.covered() || self.listing || self.glide.is_some() {
             return None;
         }
         let v = self.view();
@@ -2382,6 +2726,7 @@ impl Viewer {
             return;
         }
         self.tty.write(term::enter(self.probe.pixel_mouse, self.title_saved.is_some()).as_bytes());
+        self.pastes_marked = false;
         self.tty.write(term::BACKGROUND_QUERY.as_bytes());
         self.tty.flush();
         self.titled.clear();
@@ -2467,7 +2812,7 @@ impl Viewer {
 
     fn pick(&mut self, path: PathBuf) {
         match std::fs::read(&path) {
-            Ok(bytes) => self.open(path, bytes, None, false),
+            Ok(bytes) => self.open(path, bytes, None, false, false),
             Err(e) => {
                 if let Some(p) = self.picker.as_mut() {
                     p.note = Some(format!("Can't open {}: {}", path.display(), crate::error::io(&e)));
@@ -2494,7 +2839,7 @@ impl Viewer {
             return self.jump_to(self.row_of(y));
         }
         match read_page(&path, code) {
-            Ok(bytes) => self.open(path, bytes, land, code),
+            Ok(bytes) => self.open(path, bytes, land, code, false),
             Err(why) => self.notify(&why),
         }
         false
@@ -2504,12 +2849,17 @@ impl Viewer {
         match land {
             Land::Heading(id) => page_land_y(self.engine.anchor_y(id), id, &self.layout.blocks),
             Land::Line(n) => self.engine.code_line_y(0, *n),
+            Land::Note => {
+                let i = self.app.notes.on(&self.note_file()).position(|(i, _)| i == self.app.notes.last)?;
+                let (top, _) = self.engine.noted_extents().get(i).copied().flatten()?;
+                Some((top - f64::from(app::MATCH_CONTEXT * self.cell_h) / self.scale).max(0.0))
+            }
         }
     }
 
     /// Shows `bytes`, read from `path`, at the top or at the heading with id `heading`. The file shown before goes on
     /// the Back history.
-    fn open(&mut self, path: PathBuf, bytes: Vec<u8>, land: Option<Land>, code: bool) {
+    fn open(&mut self, path: PathBuf, bytes: Vec<u8>, land: Option<Land>, code: bool, stdin: bool) {
         self.app.clear_forward();
         self.future.clear();
         let visit = self.leave(App::default());
@@ -2520,14 +2870,15 @@ impl Viewer {
             }
         }
         self.mark_files();
-        let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+        let name = page_name(&path, stdin);
         self.start_loader(&name);
         self.land_on = land;
-        self.switch(path, false, code, name, bytes, None);
+        self.switch(path, stdin, code, name, bytes, None);
     }
 
     fn leave(&mut self, next: App) -> Visit {
         let place = Place { view: self.anchor(), history: self.history_anchors(), src: self.src.clone() };
+        self.notes_from = None;
         let mut app = self.replace_app(next);
         // Its timer runs on, so coming back would show it with none.
         app.clear_notice();

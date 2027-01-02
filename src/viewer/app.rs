@@ -1,5 +1,7 @@
 use super::keys::{Bind, Cmd, Keymap, Look, delete_word};
 use super::labels::{self, Labels};
+use super::notes::{Note, Notes};
+use crate::motion::Motion;
 use crate::term::Key;
 
 /// How many places Back goes through: jumps in a file, and files.
@@ -13,6 +15,7 @@ pub const TOC_CONTENT: u16 = 30;
 pub const TOC_MIN_COLS: u16 = 40;
 /// Rows above the first contents entry: a gap, the title, and the rule.
 pub const TOC_HEADER: u32 = 3;
+const NOTES_MIN_COLS: u16 = 50;
 /// Columns at the sidebar's right edge that hold the contents scroll bar when the list overflows.
 pub const TOC_BAR: u16 = 3;
 
@@ -163,6 +166,16 @@ pub enum Action {
     Editor,
     Copy,
     CopySelection,
+    Selection(Change),
+    AddNote,
+    NoteSaved,
+    OpenNotes,
+    CloseNotes,
+    ShowNote,
+    CopyNotes,
+    /// With the notice that says what changed.
+    NotesChanged(String),
+    GoToNote(usize),
     Suspend,
     Browse,
     BackFile,
@@ -178,6 +191,33 @@ pub enum Action {
     EndLabels,
     Follow(usize),
     Reload,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Picking {
+    #[default]
+    Off,
+    Rows,
+    /// A cursor moves, and nothing is selected until the next press.
+    Cursor,
+    Text,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Rows,
+    Cursor,
+    /// Goes on from what is selected.
+    Text,
+    Match,
+    Go(Motion),
+    SwapEnds,
+    Word,
+    Next,
+    Prev,
+    ExtendDown,
+    ExtendUp,
+    Stop,
 }
 
 #[derive(Default)]
@@ -201,6 +241,17 @@ pub struct App {
     pub gutter: bool,
     pub help: bool,
     pub help_top: u32,
+    pub notes: Notes,
+    /// The note selected in the notes list, while it is open.
+    pub note_list: Option<usize>,
+    pub note_top: usize,
+    /// The terminal is too narrow to show the page beside the notes list.
+    pub notes_cover: bool,
+    pub noted: Vec<Placed>,
+    pub selected: bool,
+    pub picking: Picking,
+    /// The keys coming in are pasted text for a note.
+    pasting: bool,
     pub expanded: bool,
     pub notice: Option<Notice>,
     pub link_url: Option<String>,
@@ -216,6 +267,16 @@ pub struct App {
     prefix: Option<char>,
     numkey: Option<(char, usize)>,
     pub keys: Keymap,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Placed {
+    /// Its place in the list.
+    pub note: usize,
+    pub top: u32,
+    pub bottom: u32,
+    /// Whether the page has its words, and not only its lines.
+    pub words: bool,
 }
 
 impl App {
@@ -274,12 +335,45 @@ impl App {
         if !(self.help || self.expanded) || (press && on_hint) {
             return None;
         }
-        // Help has no close button, so only its "?" hint or a key closes it.
+        // Help has no close button, so only a hint or a key closes it.
         if !press || self.help {
             return Some(vec![]);
         }
         self.expanded = false;
         Some(vec![Action::Collapse])
+    }
+
+    pub fn covered(&self) -> bool {
+        self.help || self.notes_cover && self.note_list.is_some()
+    }
+
+    /// Moves the notes on `file` to where their lines went in `src`, and keeps the list on the same note.
+    pub fn follow_notes(&mut self, file: &str, src: &str) {
+        let to = self.notes.follow(file, src);
+        self.note_list = self.note_list.map(|at| to.get(at).copied().unwrap_or(at));
+    }
+
+    pub fn start_note(&mut self, note: Note, src: &str) {
+        self.prompt = Some(self.notes.begin(note, src));
+        self.pasting = false;
+    }
+
+    /// True when it keeps some text for later.
+    fn end_note(&mut self) -> bool {
+        self.pasting = false;
+        let text = self.prompt.take().unwrap_or_default();
+        self.notes.cancel(text)
+    }
+
+    /// Scrolls until rows `top` to `bottom` show, or as much of them as fits.
+    pub fn reveal(&mut self, top: u32, bottom: u32) -> Vec<Action> {
+        let room = MATCH_CONTEXT.min(self.viewport / 4);
+        if self.visible_row(top) && self.visible_row(bottom) {
+            return vec![];
+        }
+        let above = top.saturating_sub(room);
+        let below = (bottom + room + 1).saturating_sub(self.viewport);
+        self.scroll_to(if top < self.scroll { above } else { below.min(above) })
     }
 
     pub fn set_expanded(&mut self, shown: bool) {
@@ -306,7 +400,7 @@ impl App {
 
     /// The hovered link's URL, while the status row shows it.
     pub fn shown_link_url(&self) -> Option<&str> {
-        self.link_url.as_deref().filter(|_| self.prompt.is_none() && self.notice.is_none() && !self.help && !self.expanded)
+        self.link_url.as_deref().filter(|_| self.prompt.is_none() && self.notice.is_none() && !self.covered() && !self.expanded)
     }
 
     pub fn clear_notice(&mut self) -> bool {
@@ -371,6 +465,10 @@ impl App {
 
     pub fn replace(&mut self, mut next: App) -> App {
         (next.wrap, next.gutter, next.toc_visible, next.themes, next.keys) = (self.wrap, self.gutter, self.toc_visible, self.themes.take(), self.keys.clone());
+        if self.notes.draft.is_some() {
+            self.end_note();
+        }
+        (next.notes, self.picking, self.note_list) = (std::mem::take(&mut self.notes), Picking::Off, None);
         std::mem::replace(self, next)
     }
 
@@ -473,7 +571,7 @@ impl App {
         a
     }
 
-    fn visible_row(&self, row: u32) -> bool {
+    pub fn visible_row(&self, row: u32) -> bool {
         row >= self.scroll && row < self.scroll + self.viewport
     }
 
@@ -588,6 +686,11 @@ impl App {
     }
 
     fn handle_key(&mut self, key: Key) -> Vec<Action> {
+        if let Key::Paste(starts) = key {
+            let noting = self.notes.draft.is_some();
+            self.pasting = starts && noting;
+            return if noting && !starts { vec![Action::Status] } else { vec![] };
+        }
         let held = self.prefix.take();
         if key == Key::Copy {
             if self.labels.take().is_some() {
@@ -639,6 +742,11 @@ impl App {
                 }
             };
         }
+        if self.notes.draft.is_some()
+            && let Some(a) = self.note_key(key)
+        {
+            return a;
+        }
         if let Some(draft) = self.prompt.as_mut() {
             return match key {
                 Key::Enter => {
@@ -679,6 +787,9 @@ impl App {
                 Key::WheelLeft(..) | Key::WheelRight(..) => self.side(key),
                 _ => vec![],
             };
+        }
+        if let Some(at) = self.note_list {
+            return self.note_list_key(key, held, at);
         }
         if self.help {
             // Trackpads send sideways wheel events while scrolling up and down, so they must not close help.
@@ -729,12 +840,161 @@ impl App {
                         a
                     }
                     Look::Cmd(Cmd::FilePicker) => vec![Action::DropThemes, Action::Browse],
+                    Look::Cmd(Cmd::Notes) if self.has_notes() => {
+                        let mut a = vec![Action::DropThemes];
+                        a.extend(self.run(Cmd::Notes));
+                        a
+                    }
                     look => self.page_key(key, look),
                 },
             };
         }
         let look = self.look(key, held);
+        if let Some(change) = self.pick_key(key, look) {
+            return vec![Action::Selection(change)];
+        }
         self.page_key(key, look)
+    }
+
+    /// The keys that the find prompt doesn't share.
+    fn note_key(&mut self, key: Key) -> Option<Vec<Action>> {
+        let text = self.prompt.as_mut()?;
+        Some(match key {
+            Key::Char(c) if self.pasting => {
+                text.push(c);
+                vec![]
+            }
+            // A note is one line, so a line break or a tab in pasted text is a space.
+            Key::Enter | Key::Ctrl(_) if self.pasting && key != Key::Ctrl('c') => {
+                if !text.ends_with(' ') {
+                    text.push(' ');
+                }
+                vec![]
+            }
+            Key::Enter => {
+                let text = std::mem::take(text);
+                let edited = self.notes.editing();
+                let saved = self.notes.save(&text);
+                self.end_note();
+                vec![match saved {
+                    true if edited => Action::NotesChanged(format!("Changed the note on {}", self.notes.list[self.notes.last].place())),
+                    true => Action::NoteSaved,
+                    false => Action::Status,
+                }]
+            }
+            // Ctrl-C still closes the prompt, for a paste whose end never came.
+            _ if self.pasting && key != Key::Ctrl('c') => vec![],
+            Key::Backspace if !text.is_empty() => return None,
+            Key::Esc | Key::Backspace | Key::Ctrl('c') => {
+                let again = self.keys.hint(Cmd::AddNote).map_or_else(String::new, |k| format!(". {} opens it again", k.name()));
+                vec![if self.end_note() { Action::Notice(format!("Note not saved{again}")) } else { Action::Status }]
+            }
+            _ => return None,
+        })
+    }
+
+    fn pick_key(&mut self, key: Key, look: Look) -> Option<Change> {
+        let (pick, next) = match self.picking {
+            Picking::Off => return None,
+            _ if look == Look::Cmd(Cmd::AddNote) => return None,
+            _ if key == Key::Esc => (Change::Stop, Picking::Off),
+            Picking::Rows => match (key, look) {
+                (Key::Char('J'), _) => (Change::ExtendDown, Picking::Rows),
+                (Key::Char('K'), _) => (Change::ExtendUp, Picking::Rows),
+                (_, Look::Cmd(Cmd::LineDown)) => (Change::Next, Picking::Rows),
+                (_, Look::Cmd(Cmd::LineUp)) => (Change::Prev, Picking::Rows),
+                (_, Look::Cmd(Cmd::SelectText)) => (Change::Text, Picking::Text),
+                (_, Look::Cmd(Cmd::SelectRow)) => (Change::Stop, Picking::Off),
+                _ => return None,
+            },
+            on => match (key, look) {
+                (_, Look::Cmd(Cmd::SelectText)) if on == Picking::Text => (Change::Stop, Picking::Off),
+                // The viewer starts the selection, unless the cursor went off the screen.
+                (_, Look::Cmd(Cmd::SelectText)) => (Change::Text, Picking::Cursor),
+                (_, Look::Cmd(Cmd::SelectRow)) => (Change::Rows, Picking::Rows),
+                (Key::Char('J'), _) if on == Picking::Text => (Change::ExtendDown, on),
+                (Key::Char('K'), _) if on == Picking::Text => (Change::ExtendUp, on),
+                (Key::Char('o'), _) if on == Picking::Text => (Change::SwapEnds, on),
+                _ => (Change::Go(motion(key, look)?), on),
+            },
+        };
+        self.prefix = None;
+        self.picking = next;
+        Some(pick)
+    }
+
+    /// The match that `n` and `N` step from, while it's on the screen.
+    fn match_in_view(&self) -> bool {
+        self.matches.get(self.current).is_some_and(|&r| self.visible_row(r))
+    }
+
+    fn note_list_key(&mut self, key: Key, held: Option<char>, at: usize) -> Vec<Action> {
+        let last = self.notes.list.len().saturating_sub(1);
+        match (key, self.look(key, held)) {
+            // The list's own keys come before the ones the config gives.
+            (Key::Char('u'), _) => {
+                let Some(what) = self.notes.undo() else { return vec![Action::Notice("Nothing to undo".into())] };
+                self.note_list = Some(self.notes.last);
+                vec![Action::NotesChanged(format!("Brought back {what}"))]
+            }
+            (Key::Char('x'), _) => {
+                let Some(place) = self.notes.delete(at) else { return vec![] };
+                self.note_list = Some(at.min(last.saturating_sub(1)));
+                vec![Action::NotesChanged(format!("Deleted the note on {place}. u brings it back"))]
+            }
+            (Key::Char('X'), _) if !self.notes.list.is_empty() => {
+                let all = self.notes.clear();
+                self.note_list = Some(0);
+                vec![Action::NotesChanged(format!("Deleted {all}. u undoes it"))]
+            }
+            (Key::Ctrl('c'), _) | (_, Look::Cmd(Cmd::Quit)) => vec![Action::Quit],
+            (Key::Ctrl('z'), _) => vec![Action::Suspend],
+            (Key::Esc, _) | (_, Look::Cmd(Cmd::Notes)) => vec![Action::CloseNotes],
+            (Key::WheelDown(..), _) if !self.covered() => self.down(WHEEL),
+            (Key::WheelUp(..), _) if !self.covered() => self.up(WHEEL),
+            (Key::WheelLeft(..) | Key::WheelRight(..), _) if !self.covered() => self.side(key),
+            _ if self.notes.list.is_empty() => vec![],
+            (Key::Enter, _) => vec![Action::GoToNote(at)],
+            (_, Look::Cmd(Cmd::CopySource)) => vec![Action::CopyNotes],
+            (_, Look::Cmd(Cmd::AddNote)) if self.selected => vec![Action::AddNote],
+            (_, Look::Cmd(Cmd::Edit)) => {
+                self.prompt = self.notes.edit(at);
+                vec![Action::Status]
+            }
+            (Key::WheelDown(..), _) | (_, Look::Cmd(Cmd::LineDown)) => self.note_step(true),
+            (Key::WheelUp(..), _) | (_, Look::Cmd(Cmd::LineUp)) => self.note_step(false),
+            (_, Look::Cmd(Cmd::Top)) => self.pick_note(0),
+            (_, Look::Cmd(Cmd::Bottom)) => self.pick_note(last),
+            _ => vec![],
+        }
+    }
+
+    pub fn note_step(&mut self, down: bool) -> Vec<Action> {
+        let Some(at) = self.note_list else { return vec![] };
+        self.pick_note(if down { at + 1 } else { at.saturating_sub(1) })
+    }
+
+    pub fn pick_note(&mut self, at: usize) -> Vec<Action> {
+        // An open prompt is about the note it opened on.
+        if self.prompt.is_some() {
+            return vec![];
+        }
+        self.note_list = Some(at.min(self.notes.list.len().saturating_sub(1)));
+        vec![Action::ShowNote]
+    }
+
+    /// Whether there are notes to list, or a delete to undo in the list.
+    fn has_notes(&self) -> bool {
+        !self.notes.list.is_empty() || self.notes.can_undo()
+    }
+
+    /// The note the list opens on: the one saved last, unless only others are in view.
+    fn note_in_view(&self) -> usize {
+        let end = self.scroll + self.viewport;
+        let mut seen = self.noted.iter().filter(|n| n.top < end && n.bottom >= self.scroll).map(|n| n.note).peekable();
+        let first = seen.peek().copied();
+        let last = self.notes.last;
+        (if seen.any(|i| i == last) { last } else { first.unwrap_or(last) }).min(self.notes.list.len().saturating_sub(1))
     }
 
     fn look(&mut self, key: Key, held: Option<char>) -> Look {
@@ -781,6 +1041,31 @@ impl App {
             Cmd::Edit => vec![Action::Editor],
             Cmd::LinkLabels => vec![Action::StartLabels],
             Cmd::CopySource => vec![Action::Copy],
+            Cmd::AddNote => {
+                let first = match self.picking {
+                    Picking::Cursor => Some(Change::Word),
+                    _ if !self.selected && self.match_in_view() => Some(Change::Match),
+                    _ => None,
+                };
+                first.map(Action::Selection).into_iter().chain([Action::AddNote]).collect()
+            }
+            Cmd::SelectText | Cmd::SelectRow => {
+                let found = (!self.selected && self.match_in_view()).then_some(Action::Selection(Change::Match));
+                let (pick, next) = match cmd {
+                    Cmd::SelectRow => (Change::Rows, Picking::Rows),
+                    _ if self.selected || found.is_some() => (Change::Text, Picking::Text),
+                    _ => (Change::Cursor, Picking::Cursor),
+                };
+                self.picking = next;
+                found.into_iter().chain([Action::Selection(pick)]).collect()
+            }
+            Cmd::Notes if !self.has_notes() => vec![Action::Notice(format!("No notes yet{}", self.how_to_note()))],
+            Cmd::Notes => {
+                self.clear_notice();
+                self.picking = Picking::Off;
+                (self.note_list, self.note_top) = (Some(self.note_in_view()), 0);
+                vec![Action::OpenNotes]
+            }
             Cmd::FilePicker => vec![Action::Browse],
             Cmd::ThemePicker => vec![Action::OpenThemes],
             Cmd::Reload => vec![Action::Reload],
@@ -809,6 +1094,20 @@ impl App {
         }
     }
 
+    pub fn section_noted(&self, i: usize) -> bool {
+        let next = self.entries.get(i + 1).map_or(u32::MAX, |e| e.row);
+        self.noted.iter().any(|n| self.entries[i].row <= n.top && n.top < next)
+    }
+
+    pub fn how_to_note(&self) -> String {
+        let key = |c| self.keys.hint(c).map(Bind::name);
+        match (key(Cmd::AddNote), key(Cmd::SelectText)) {
+            (Some(add), Some(keys)) => format!(". Select text with the mouse or {keys}, then press {add}"),
+            (Some(add), None) => format!(". Select text, then press {add}"),
+            _ => String::new(),
+        }
+    }
+
     fn sideways(&self) -> String {
         let keys: Vec<String> = [Cmd::ScrollLeft, Cmd::ScrollRight].into_iter().filter_map(|c| self.keys.hint(c)).map(Bind::name).collect();
         if keys.is_empty() { "Shift+wheel".into() } else { format!("{} or Shift+wheel", keys.join(" ")) }
@@ -820,6 +1119,7 @@ impl App {
             Key::WheelUp(..) => self.up(WHEEL),
             Key::WheelLeft(..) | Key::WheelRight(..) => self.side(key),
             Key::Enter if self.search_active() => self.next(),
+            Key::Esc if self.selected => vec![Action::Selection(Change::Stop)],
             Key::Esc if self.search_active() => self.clear_search(),
             Key::Esc if self.toc_visible => {
                 self.toc_visible = false;
@@ -1010,8 +1310,11 @@ impl App {
         self.toc_grab = None;
     }
 
-    /// The contents sidebar's width at `cols` columns: 0 while it is hidden or has no entries.
-    pub fn toc_cols(&self, cols: u16) -> u16 {
+    /// The width at `cols` columns of the panel beside the page, 0 without one: the notes, the themes, or the contents.
+    pub fn panel_cols(&self, cols: u16) -> u16 {
+        if self.note_list.is_some() && notes_width(cols) > 0 {
+            return notes_width(cols);
+        }
         if (self.toc_visible && !self.entries.is_empty()) || self.themes.is_some() { toc_width(cols) } else { 0 }
     }
 
@@ -1029,9 +1332,13 @@ impl App {
         Some(self.entries.iter().rposition(|e| e.row <= self.scroll).unwrap_or(0))
     }
 
+    pub fn prompt_label(&self) -> String {
+        self.notes.draft.as_ref().map_or_else(|| " /".into(), |n| format!(" Note on {}: ", n.lines()))
+    }
+
     pub fn status(&self, name: &str) -> String {
         if let Some(d) = &self.prompt {
-            return format!(" /{d} ");
+            return format!("{}{d} ", self.prompt_label());
         }
         if let Some(url) = self.shown_link_url() {
             return format!(" {url} ");
@@ -1045,7 +1352,7 @@ impl App {
 
     pub fn status_base(&self, name: &str) -> String {
         if let Some(d) = &self.prompt {
-            return format!(" /{d} ");
+            return format!("{}{d} ", self.prompt_label());
         }
         let mut s = format!(" {name} ");
         if self.missing {
@@ -1082,7 +1389,16 @@ impl App {
             return vec![self.quit_hint(), esc("back to the page")];
         }
         if self.prompt.is_some() {
-            return vec![("Enter".into(), "find", Bind::One(Key::Enter)), esc("cancel")];
+            return vec![("Enter".into(), if self.notes.draft.is_some() { "save" } else { "find" }, Bind::One(Key::Enter)), esc("cancel")];
+        }
+        let key = |label: &str, what, c| (label.to_string(), what, Bind::One(Key::Char(c)));
+        if self.note_list.is_some() {
+            let undo = self.notes.can_undo().then(|| key("u", "undo", 'u'));
+            if self.notes.list.is_empty() {
+                return [Some(esc("back")), undo].into_iter().flatten().collect();
+            }
+            let go = ("Enter".into(), "go to", Bind::One(Key::Enter));
+            return [Some(go), Some(esc("back")), self.hint(Cmd::Edit, "edit"), Some(key("x", "delete", 'x')), self.hint(Cmd::CopySource, "copy all"), undo].into_iter().flatten().collect();
         }
         if self.help {
             let scroll = self.pair(Cmd::LineDown, Cmd::LineUp, "scroll").map(|(l, w, down)| (l, w, self.keys.hint(Cmd::ScreenDown).unwrap_or(down)));
@@ -1091,6 +1407,19 @@ impl App {
         if self.themes.is_some() {
             return vec![("Space".into(), "preview", Bind::One(Key::Char(' '))), ("Enter".into(), "save", Bind::One(Key::Enter)), esc("cancel")];
         }
+        let word = || Some(key("w/b", "word", 'w'));
+        if self.picking == Picking::Cursor {
+            return [self.hint(Cmd::SelectText, "select"), Some(esc("cancel")), word(), self.pair(Cmd::LineDown, Cmd::LineUp, "line")].into_iter().flatten().collect();
+        }
+        if self.picking == Picking::Text {
+            return [self.hint(Cmd::AddNote, "note"), Some(esc("cancel")), word(), self.pair(Cmd::LineDown, Cmd::LineUp, "line")].into_iter().flatten().collect();
+        }
+        if self.picking == Picking::Rows {
+            return [self.hint(Cmd::AddNote, "note"), Some(esc("cancel")), self.pair(Cmd::LineDown, Cmd::LineUp, "move"), Some(key("J/K", "extend", 'J'))].into_iter().flatten().collect();
+        }
+        if self.selected {
+            return [self.hint(Cmd::AddNote, "note"), Some(esc("clear")), self.hint(Cmd::Help, "help")].into_iter().flatten().collect();
+        }
         if !self.query.is_empty() && self.matches.is_empty() {
             return [Some(self.quit_hint()), self.hint(Cmd::Find, "find again"), Some(esc("clear"))].into_iter().flatten().collect();
         }
@@ -1098,7 +1427,8 @@ impl App {
             return [Some(self.quit_hint()), self.pair(Cmd::NextMatch, Cmd::PrevMatch, "next/prev"), Some(esc("clear")), self.hint(Cmd::Help, "help")].into_iter().flatten().collect();
         }
         let toc = if self.entries.is_empty() { None } else { self.hint(Cmd::ToggleToc, "toc") };
-        [self.hint(Cmd::Help, "help"), self.hint(Cmd::Find, "find"), toc, self.hint(Cmd::Edit, "edit")].into_iter().flatten().collect()
+        let notes = if self.notes.list.is_empty() { None } else { self.hint(Cmd::Notes, "notes") };
+        [self.hint(Cmd::Help, "help"), notes, self.hint(Cmd::Find, "find"), toc, self.hint(Cmd::Edit, "edit")].into_iter().flatten().collect()
     }
 }
 
@@ -1108,6 +1438,24 @@ enum Step {
     Wheel,
     Half,
     Page,
+}
+
+/// Vim's keys. The ones that scroll the page keep the keys the config gives them.
+fn motion(key: Key, look: Look) -> Option<Motion> {
+    Some(match (key, look) {
+        (Key::Char('w'), _) => Motion::NextWord,
+        (Key::Char('e'), _) => Motion::WordEnd,
+        (Key::Char('b'), _) => Motion::PrevWord,
+        (Key::Char('0' | '^'), _) => Motion::LineStart,
+        (Key::Char('$'), _) => Motion::LineEnd,
+        (_, Look::Cmd(Cmd::ScrollLeft)) => Motion::Left,
+        (_, Look::Cmd(Cmd::ScrollRight)) => Motion::Right,
+        (_, Look::Cmd(Cmd::LineDown)) => Motion::Down,
+        (_, Look::Cmd(Cmd::LineUp)) => Motion::Up,
+        (_, Look::Cmd(Cmd::Top)) => Motion::Top,
+        (_, Look::Cmd(Cmd::Bottom)) => Motion::Bottom,
+        _ => return None,
+    })
 }
 
 /// The scroll keys, for the page and the help screen alike: the step, and whether it goes down.
@@ -1154,6 +1502,11 @@ pub fn toc_entries(headings: &[Heading]) -> Vec<Entry> {
 
 pub fn toc_width(cols: u16) -> u16 {
     if cols < TOC_MIN_COLS { 0 } else { (TOC_CONTENT + 1).min(cols / 3) }
+}
+
+/// The width of the notes list beside the page, or 0 with no room for both.
+pub fn notes_width(cols: u16) -> u16 {
+    if cols < NOTES_MIN_COLS { 0 } else { (cols.min(115) * 2 / 5).max(24) }
 }
 
 #[cfg(test)]
@@ -1223,9 +1576,252 @@ mod tests {
         assert_eq!(a.scroll, 0);
     }
 
+    fn noted(places: &[u32]) -> App {
+        let mut a = app(100, 20);
+        for &line in places {
+            a.start_note(note_on(line), "");
+            type_in(&mut a, "why");
+            assert_eq!(a.handle(Key::Enter), vec![Action::NoteSaved]);
+        }
+        a
+    }
+
+    fn note_on(line: u32) -> Note {
+        Note { file: "a.md".into(), quote: "q".into(), on: crate::render::engine::Noted { lines: (line, line), ..Default::default() }, ..Note::default() }
+    }
+
+    fn type_in(a: &mut App, text: &str) {
+        text.chars().for_each(|c| drop(a.handle(Key::Char(c))));
+    }
+
+    #[test]
+    fn a_note_is_typed_and_saved_or_dropped() {
+        let mut a = noted(&[3]);
+        assert_eq!((a.notes.list[0].text.as_str(), a.prompt.is_none(), a.query.as_str()), ("why", true, ""));
+        for leave in [Key::Esc, Key::Ctrl('c'), Key::Enter, Key::Backspace] {
+            a.start_note(note_on(4), "");
+            assert_eq!(a.status("a.md"), " Note on 4:  ");
+            assert_eq!(a.handle(leave), vec![Action::Status], "{leave:?}");
+            assert!(a.prompt.is_none() && a.notes.draft.is_none() && a.notes.list.len() == 1, "{leave:?}");
+        }
+        a.start_note(note_on(4), "");
+        type_in(&mut a, "half");
+        assert_eq!(a.handle(Key::Esc), vec![Action::Notice("Note not saved. a opens it again".into())]);
+        a.start_note(note_on(4), "");
+        assert_eq!(a.prompt.as_deref(), Some("half"));
+        a.handle(Key::Ctrl('u'));
+        a.handle(Key::Esc);
+        a.start_note(note_on(4), "");
+        type_in(&mut a, "two words");
+        a.handle(Key::Ctrl('w'));
+        a.handle(Key::Backspace);
+        assert_eq!(a.prompt.as_deref(), Some("two"), "the note prompt edits as the find prompt does");
+    }
+
+    #[test]
+    fn a_line_break_in_pasted_text_does_not_save_the_note() {
+        let mut a = app(100, 20);
+        a.start_note(note_on(1), "");
+        assert_eq!(keys(&mut a, &[Key::Paste(true), Key::Char('a'), Key::Enter, Key::Enter, Key::Ctrl('i'), Key::Char('t')]), vec![]);
+        assert_eq!(a.handle(Key::Paste(false)), vec![Action::Status]);
+        assert_eq!(a.prompt.as_deref(), Some("a t"));
+        assert_eq!(a.handle(Key::Enter), vec![Action::NoteSaved]);
+        assert_eq!(keys(&mut a, &[Key::Paste(true), Key::Paste(false)]), vec![], "a paste outside the prompt marks nothing");
+    }
+
+    #[test]
+    fn the_line_keys_move_the_selection_only_while_selecting() {
+        let mut a = app(100, 20);
+        assert_eq!(a.handle(Key::Char('V')), vec![Action::Selection(Change::Rows)]);
+        for (k, rows) in [(Key::Char('j'), Change::Next), (Key::Up, Change::Prev), (Key::Char('J'), Change::ExtendDown), (Key::Char('K'), Change::ExtendUp)] {
+            assert_eq!(a.handle(k), vec![Action::Selection(rows)], "{k:?}");
+        }
+        assert_eq!(a.scroll, 0);
+        a.handle(Key::Char('d'));
+        assert_eq!(a.scroll, 10, "the other keys still scroll");
+        for k in [Key::Esc, Key::Char('V')] {
+            a.picking = Picking::Rows;
+            assert_eq!(a.handle(k), vec![Action::Selection(Change::Stop)]);
+        }
+        a.handle(Key::Char('j'));
+        assert_eq!(a.scroll, 11);
+        assert_eq!(a.handle(Key::Char('x')), vec![]);
+    }
+
+    #[test]
+    fn v_goes_on_from_a_selection_or_the_match_or_a_cursor() {
+        let on = |c| vec![Action::Selection(c)];
+        let start = |found: bool, selected: bool| {
+            let mut a = app(100, 20);
+            a.selected = selected;
+            a.matches = if found { vec![5] } else { vec![] };
+            let did = a.handle(Key::Char('v'));
+            (did, a.picking)
+        };
+        assert_eq!(start(false, false), (on(Change::Cursor), Picking::Cursor));
+        assert_eq!(start(true, false), ([on(Change::Match), on(Change::Text)].concat(), Picking::Text));
+        assert_eq!(start(true, true), (on(Change::Text), Picking::Text));
+
+        let mut a = app(100, 20);
+        a.handle(Key::Char('v'));
+        for (k, m) in [('w', Motion::NextWord), ('h', Motion::Left), ('j', Motion::Down), ('$', Motion::LineEnd), ('G', Motion::Bottom)] {
+            assert_eq!(a.handle(Key::Char(k)), on(Change::Go(m)), "{k}");
+        }
+        assert_eq!(a.scroll, 0);
+        assert_eq!(a.handle(Key::Char('a')), [on(Change::Word), vec![Action::AddNote]].concat(), "a cursor is on a word");
+        assert_eq!((a.handle(Key::Char('v')), a.picking), (on(Change::Text), Picking::Cursor), "the viewer knows if the cursor still shows");
+        a.picking = Picking::Text;
+        assert_eq!(a.handle(Key::Char('o')), on(Change::SwapEnds));
+        assert_eq!((a.handle(Key::Char('V')), a.picking), (on(Change::Rows), Picking::Rows));
+        assert_eq!((a.handle(Key::Char('v')), a.picking), (on(Change::Text), Picking::Text));
+        assert_eq!((a.handle(Key::Char('v')), a.picking), (on(Change::Stop), Picking::Off));
+    }
+
+    #[test]
+    fn a_note_goes_on_the_match_only_while_it_shows() {
+        let mut a = app(100, 20);
+        a.matches = vec![5];
+        assert_eq!(a.handle(Key::Char('a')), vec![Action::Selection(Change::Match), Action::AddNote]);
+        a.scroll = 50;
+        assert_eq!(a.handle(Key::Char('a')), vec![Action::AddNote]);
+    }
+
+    #[test]
+    fn a_selected_row_comes_into_view() {
+        let mut a = app(200, 20);
+        assert_eq!(a.reveal(0, 19), vec![]);
+        a.reveal(30, 32);
+        assert_eq!(a.scroll, 16);
+        a.reveal(10, 12);
+        assert_eq!(a.scroll, 7);
+        a.reveal(50, 90);
+        assert_eq!(a.scroll, 47, "a row taller than the screen shows from its top");
+    }
+
+    #[test]
+    fn the_notes_list_moves_deletes_and_copies() {
+        let mut a = app(100, 20);
+        assert!(matches!(&a.handle(Key::Char('A'))[..], [Action::Notice(n)] if n.starts_with("No notes yet") && n.contains("press a")));
+        let mut a = noted(&[1, 2, 3]);
+        let changed = |what: &str| vec![Action::NotesChanged(what.into())];
+        let lines = |a: &App| a.notes.list.iter().map(|n| n.on.lines.0).collect::<Vec<_>>();
+        a.show_notice("Saved the note", OnClick::Hints);
+        assert_eq!((a.handle(Key::Char('A')), a.note_list), (vec![Action::OpenNotes], Some(2)));
+        assert!(a.notice.is_none(), "the list's keys show in the status row");
+        assert_eq!(keys(&mut a, &[Key::Char('k'), Key::Char('k'), Key::Char('k'), Key::Char('j')]), vec![Action::ShowNote; 4]);
+        assert_eq!((a.note_list, a.scroll), (Some(1), 0));
+        assert_eq!(a.handle(Key::Enter), vec![Action::GoToNote(1)]);
+        assert_eq!(a.handle(Key::Char('c')), vec![Action::CopyNotes]);
+        assert_eq!((a.handle(Key::Char('x')), lines(&a), a.note_list), (changed("Deleted the note on a.md:2. u brings it back"), vec![1, 3], Some(1)));
+        assert_eq!((a.handle(Key::Char('X')), lines(&a)), (changed("Deleted 2 notes. u undoes it"), vec![]));
+        assert_eq!((keys(&mut a, &[Key::Enter, Key::Char('x'), Key::Char('e'), Key::Char('j')]), a.note_list), (vec![], Some(0)), "the empty list stays for an undo");
+        assert_eq!(a.handle(Key::Char('u')), changed("Brought back 2 notes"));
+        assert_eq!((a.handle(Key::Char('u')), lines(&a), a.note_list), (changed("Brought back the note on a.md:2"), vec![1, 2, 3], Some(1)));
+        assert_eq!(a.handle(Key::Char('u')), vec![Action::Notice("Nothing to undo".into())]);
+        let mut a = noted(&[1]);
+        a.handle(Key::Char('A'));
+        assert_eq!(a.handle(Key::Esc), vec![Action::CloseNotes]);
+        assert_eq!(a.handle(Key::Char('A')), vec![Action::CloseNotes]);
+        assert_eq!(a.handle(Key::Char('q')), vec![Action::Quit]);
+    }
+
+    #[test]
+    fn the_keys_of_notes_come_before_the_ones_the_config_gives() {
+        let table = [("edit", "x"), ("copy_source", "u"), ("line_down", "J"), ("line_up", "K")].map(|(c, k)| (c.to_string(), vec![k.to_string()]));
+        let keys = Keymap::build(&table.into(), &mut vec![], &mut vec![]);
+        let mut a = noted(&[1, 2]).with_keys(keys);
+        a.handle(Key::Char('A'));
+        a.handle(Key::Char('x'));
+        assert_eq!((a.notes.list.len(), &a.prompt), (1, &None));
+        a.handle(Key::Char('u'));
+        assert_eq!(a.notes.list.len(), 2);
+        (a.note_list, a.picking) = (None, Picking::Rows);
+        assert_eq!([Key::Char('J'), Key::Char('K')].map(|k| a.handle(k)), [Change::ExtendDown, Change::ExtendUp].map(|c| vec![Action::Selection(c)]));
+    }
+
+    #[test]
+    fn the_wheel_scrolls_the_page_beside_the_list() {
+        let mut a = noted(&[1, 2]);
+        a.handle(Key::Char('A'));
+        assert_eq!((a.handle(Key::WheelDown(60, 9)), a.scroll, a.note_list), (vec![Action::Scroll], WHEEL, Some(1)));
+        assert_eq!(a.handle(Key::WheelRight(60, 9)), vec![Action::ScrollCode(60, 9, CODE_WHEEL)]);
+        a.notes_cover = true;
+        assert_eq!((a.handle(Key::WheelUp(60, 9)), a.scroll, a.note_list), (vec![Action::ShowNote], WHEEL, Some(0)));
+    }
+
+    #[test]
+    fn the_notes_list_takes_the_place_of_the_other_panels() {
+        let mut a = noted(&[1]);
+        a.set_headings(&[h(1, "h", 0)]);
+        a.toc_visible = true;
+        a.handle(Key::Char('A'));
+        assert_eq!([200, 69, 50, 49].map(|c| a.panel_cols(c)), [46, 27, 24, toc_width(49)]);
+        a.note_list = None;
+        a.open_themes(vec!["One".into()], 0);
+        assert_eq!(a.handle(Key::Char('A')), vec![Action::DropThemes, Action::OpenNotes]);
+        let mut a = app(100, 20);
+        a.open_themes(vec!["One".into()], 0);
+        assert!(matches!(&a.handle(Key::Char('A'))[..], [Action::Notice(_)]), "with no notes, the themes stay");
+    }
+
+    #[test]
+    fn the_list_edits_a_note_in_place() {
+        let mut a = noted(&[1, 2]);
+        keys(&mut a, &[Key::Char('A'), Key::Char('k')]);
+        assert_eq!((a.handle(Key::Char('e')), a.prompt.as_deref()), (vec![Action::Status], Some("why")));
+        type_in(&mut a, " not");
+        assert_eq!(a.handle(Key::Enter), vec![Action::NotesChanged("Changed the note on a.md:1".into())]);
+        assert_eq!((a.notes.list[0].text.as_str(), a.note_list), ("why not", Some(0)));
+        a.handle(Key::Char('e'));
+        type_in(&mut a, "x");
+        assert_eq!((a.pick_note(1), a.note_step(true), a.note_list), (vec![], vec![], Some(0)), "the mouse leaves the list on the note being edited");
+        assert_eq!((a.handle(Key::Esc), a.notes.list[0].text.as_str(), a.note_list), (vec![Action::Status], "why not", Some(0)));
+    }
+
+    #[test]
+    fn the_list_opens_on_the_note_in_view_and_the_contents_name_its_section() {
+        let mut a = noted(&[1, 2, 3]);
+        a.noted = [(0, 2, 3), (1, 40, 41), (2, 80, 80)].map(|(note, top, bottom)| Placed { note, top, bottom, words: true }).to_vec();
+        a.scroll = 41;
+        a.handle(Key::Char('A'));
+        assert_eq!(a.note_list, Some(1));
+        a.note_list = None;
+        a.scroll = 60;
+        a.handle(Key::Char('A'));
+        assert_eq!(a.note_list, Some(2), "with none in view, the last one saved");
+        a.set_headings(&[1, 10, 40].map(|row| Heading { level: 1, title: "h".into(), row }));
+        assert_eq!([0, 1, 2].map(|i| a.section_noted(i)), [true, false, true]);
+    }
+
+    #[test]
+    fn a_selection_names_its_keys_and_esc_clears_it_first() {
+        let mut a = app(100, 20);
+        a.selected = true;
+        a.toc_visible = true;
+        assert_eq!(a.hints().iter().map(|h| h.1).collect::<Vec<_>>(), ["note", "clear", "help"]);
+        assert_eq!(a.handle(Key::Esc), vec![Action::Selection(Change::Stop)]);
+    }
+
+    #[test]
+    fn notes_stay_across_files_and_an_open_one_does_not() {
+        let mut a = noted(&[1]);
+        a.handle(Key::Char('v'));
+        a.start_note(note_on(2), "");
+        let old = a.replace(App::default());
+        assert!(a.notes.list.len() == 1 && a.notes.draft.is_none() && a.prompt.is_none());
+        assert!(old.prompt.is_none() && old.picking == Picking::Off && old.notes.list.is_empty());
+    }
+
+    #[test]
+    fn the_hints_name_notes_only_once_there_are_some() {
+        let names = |a: &App| a.hints().iter().map(|h| h.1).collect::<Vec<_>>();
+        assert_eq!(names(&app(100, 20)), ["help", "find", "edit"]);
+        assert_eq!(names(&noted(&[1])), ["help", "notes", "find", "edit"]);
+    }
+
     #[test]
     fn less_only_keys_do_nothing() {
-        for k in [Key::Char('b'), Key::Char('v'), Key::Char('Q')] {
+        for k in [Key::Char('b'), Key::Char('Q')] {
             let mut a = app(100, 20);
             a.scroll = 40;
             assert_eq!(a.handle(k), vec![], "{k:?}");
@@ -2079,7 +2675,7 @@ mod tests {
         assert_eq!(a.handle(Key::Char('T')), vec![Action::OpenThemes]);
         let two = || vec!["follow".to_string(), "github-dark".to_string()];
         a.themes = Some(super::super::themes::List::new(two(), 0, 10));
-        assert_eq!(a.toc_cols(120), toc_width(120));
+        assert_eq!(a.panel_cols(120), toc_width(120));
         assert_eq!(a.handle(Key::Char('k')), vec![]);
         assert_eq!(a.handle(Key::Char('j')), vec![Action::Status]);
         assert_eq!(a.handle(Key::Char(' ')), vec![Action::PreviewTheme]);

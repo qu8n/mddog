@@ -226,6 +226,7 @@ How it works:
 - `Enter`, `Esc`, the digits, the mouse, and the rest of the file list keep their own keys, and so do:
   - The find prompt: `Ctrl-u` clears it and `Ctrl-w` deletes a word
   - The link labels: letters pick a label
+  - The [notes](/docs/notes): `J` and `K` extend a selection made with the keys. In the list, `x` deletes a note, `X` deletes all, and `u` undoes a delete
   - The theme list: the `line_down` and `line_up` keys step, `Space` previews, `Enter` saves, and `Esc` cancels
 
 When writing custom keys, note that letters are case-sensitive, so `b` and `B` are different keys. The following keys can be in any case: `Ctrl-b`, `PgUp`, `PgDn`, `Space`, `Tab`, `Backspace`, `Home`, `End`, `Up`, `Down`, `Left` and `Right`. Two characters, such as `gg`, are a key pressed twice or two keys pressed in turn.
@@ -255,6 +256,10 @@ When writing custom keys, note that letters are case-sensitive, so `b` and `B` a
 | `file_picker` | `Ctrl-p` |
 | `edit` | `e` |
 | `copy_source` | `c` |
+| `add_note` | `a` |
+| `select_text` | `v` |
+| `select_row` | `V` |
+| `notes` | `A` |
 | `link_labels` | `f` |
 | `toggle_wrap` | `w` |
 | `toggle_gutter` | `L` |

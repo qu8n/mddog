@@ -40,6 +40,7 @@
 - **TUI with GUI-like features:** table of contents, find in page, file picker, and live reload
 - **Mouse support:** click links and buttons, select text, and scroll with the mouse wheel
 - **Keyboard-first:** Vim-style key bindings to navigate and find text, plus Vimium-style link labels
+- **Notes:** write notes on parts of a page and paste them to an AI agent, with the file and line numbers
 - **Configurable themes:** use built-in GitHub and Obsidian themes or write your own
 
 See the [docs](https://mddog.dev/docs) for more.
