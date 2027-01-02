@@ -1,0 +1,76 @@
+---
+title: Comments
+description: Comment on parts of a page, then paste your comments to a person or an AI agent.
+---
+
+Add comments to a page while you read it, as you would in Google Docs. Use them to annotate a plan that an AI agent wrote, or to review a document. Each comment keeps the file name, the line numbers, and the text it's about.
+
+1. Select text with the mouse, or [with the keys](#select-with-the-keys)
+2. Press `a`, type your comment, and press `Enter`
+3. Repeat for each comment, then paste them where you need them
+
+If you press `a` with nothing selected, mddog selects the first row on the screen for you.
+
+mddog copies all your comments to the clipboard each time you save one. This works over SSH too. They look like this:
+
+```md
+## plan.md:4-6
+> We will store sessions in Redis.
+
+Why not Postgres? We already run it.
+
+## plan.md:21
+> Rollout
+
+Too short. Make it 4 weeks.
+```
+
+## Select with the keys
+
+The quickest way to a few words is to search for them. Press `/`, type a word, press `Enter`, then press `n` until you're on the right match. Press `a` to comment on the match, or `v` to select more text first.
+
+After you press `v`, these keys move the end of the selection, as in Vim:
+
+- `h` and `l` move by a letter, and `j` and `k` by a line
+- `w` and `e` add the next word, and `b` takes the last one off
+- `0` and `$` go to the start and end of the line, and `gg` and `G` to the start and end of the page
+- `o` switches to the other end of the selection
+- `n` and `N` select the next and previous match instead
+- `Esc` or `v` stops selecting
+
+The match always stays selected. With only the match selected, `b` adds the word before it, and `w` adds the word after.
+
+With no match on the screen, `v` shows a cursor at the top. Move it with the same keys, then press `v` again to start selecting there.
+
+To select whole rows, press `V`. A row is a paragraph, a list item, a table row, or a line of code. `j` and `k` move to the next and previous row, and `J` and `K` extend the selection down and up.
+
+You can select images and diagrams too. Your comment names an image by its alt text and file, such as `Image: Logo (logo.svg)`. It names a diagram by its heading and first few words, such as `Flowchart in "How it works": Browser, Redis`.
+
+## See your comments
+
+Text with a comment has a colored background and a bar on its left. To change the color, set [`--mddog-comment-mark`](/docs/themes#page) in a theme. Hover over it to read the comment at the bottom of the screen. In the table of contents, a `▎` marks each section that has a comment.
+
+Press `A` to list your comments beside the page, in a window at least 50 columns wide. As you move through the list, the page scrolls to each comment's text and selects it.
+
+- `j` and `k` move through the comments, and a click picks one
+- `Enter` closes the list and stays at the comment's place, in its own file
+- `e` edits the comment
+- `x` deletes the comment, and `X` deletes all of them
+- `u` undoes the last delete
+- `c` copies them all again
+- `a` adds another comment on the selected text
+- `Esc` closes the list and goes back to where you were reading
+
+For a comment in another file, or one whose text is gone from the page, the list shows the text it's about.
+
+If you press `Esc` while you type a new comment, mddog keeps what you typed. Press `a` on the same text to go on with it.
+
+## Save your comments to a file
+
+mddog never changes the file you're reading. When you quit, it prints your comments in the terminal and then forgets them. To save them, send mddog's output to a file:
+
+```sh
+mdd plan.md > comments.md
+```
+
+If the file changes while it's open, mddog moves the line numbers in your comments to match. Comments on several files go in the same list.

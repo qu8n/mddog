@@ -41,8 +41,8 @@ pub struct Theme {
     /// A diagram's copy and expand buttons.
     pub button_bg: Rgb,
     pub code_fg: Option<Rgb>,
-    /// Marks the parts that have a note.
-    pub note: Rgb,
+    /// Marks the parts that have a comment.
+    pub comment_mark: Rgb,
     pub code_bg: Rgb,
     pub pre_bg: Rgb,
     pub alt_bg: Rgb,
@@ -166,7 +166,7 @@ impl Theme {
             border: c("border"),
             button_bg: c("button-bg"),
             code_fg: t.code_fg(),
-            note: t.palette.note,
+            comment_mark: t.palette.comment_mark,
             code_bg: c("code-bg"),
             pre_bg: c("pre-bg"),
             alt_bg: c("alt-bg"),

@@ -6,7 +6,7 @@ use pty::*;
 use std::io::Write;
 use std::path::PathBuf;
 
-const PLAN: &str = "# Plan\n\nWe **store** sessions\nin Redis.\n\n- one\n- two\n\n```\nlet a = 1;\nlet b = 2;\n```\n\n| Name | Note |\n|------|------|\n| gamma | delta |\n\nSee [code](a.rs).\n";
+const PLAN: &str = "# Plan\n\nWe **store** sessions\nin Redis.\n\n- one\n- two\n\n```\nlet a = 1;\nlet b = 2;\n```\n\n| Name | Comment |\n|------|------|\n| gamma | delta |\n\nSee [code](a.rs).\n";
 
 struct Session {
     v: Viewer,
@@ -29,7 +29,7 @@ impl Session {
     }
 
     fn run(name: &str, plan: &str, cols: u16, run: &str) -> Session {
-        let dir = std::env::temp_dir().join(format!("mddog-notes-{name}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("mddog-comments-{name}-{}", std::process::id()));
         std::fs::create_dir_all(dir.join(".git")).unwrap();
         std::fs::write(dir.join("plan.md"), plan).unwrap();
         std::fs::write(dir.join("a.rs"), "fn a() {}\nfn b() {}\n").unwrap();
@@ -71,18 +71,18 @@ impl Session {
 }
 
 #[test]
-fn notes_written_with_the_keys_come_out_when_mdd_quits() {
+fn comments_written_with_the_keys_come_out_when_mdd_quits() {
     let mut s = Session::start("keys");
     s.keys("V").keys("j").keys("aWhy not Postgres?\r").keys("jJ").keys("aMerge these\r");
     let copied = s.copied();
     let want = "## plan.md:3-4\n> We store sessions in Redis.\n\nWhy not Postgres?\n\n## plan.md:6-7\n> one\n> two\n\nMerge these\n";
     assert_eq!(s.quit(), want);
-    assert_eq!(copied, mddog::term::kitty::base64(want.as_bytes()), "the clipboard has every note");
+    assert_eq!(copied, mddog::term::kitty::base64(want.as_bytes()), "the clipboard has every comment");
     assert_eq!(std::fs::read_to_string(s.dir.join("plan.md")).unwrap(), PLAN, "mddog never writes the file it shows");
 }
 
 #[test]
-fn a_paste_is_one_note_and_a_reload_moves_its_lines() {
+fn a_paste_is_one_comment_and_a_reload_moves_its_lines() {
     let mut s = Session::start("paste");
     s.keys("Vjjj").keys("a").keys("\x1b[200~\x7f\x1b[31mfirst\r\nsecond\x1b[201~");
     s.save(&format!("New line.\n\n{PLAN}")).keys(" third\r");
@@ -100,7 +100,7 @@ fn a_linked_file_has_its_own_lines_in_the_same_list() {
 }
 
 #[test]
-fn a_deleted_note_and_a_cancelled_one_do_not_come_out() {
+fn a_deleted_comment_and_a_cancelled_one_do_not_come_out() {
     let mut s = Session::start("delete");
     s.keys("a").keys("aOne\r").keys("j").keys("aTwo\r").keys("aNo\x1b");
     s.keys("A").keys("k").keys("x").keys("\x1b");
@@ -108,25 +108,25 @@ fn a_deleted_note_and_a_cancelled_one_do_not_come_out() {
 }
 
 #[test]
-fn with_no_notes_nothing_is_written() {
+fn with_no_comments_nothing_is_written() {
     let mut s = Session::start("none");
     assert_eq!(s.keys("jV").quit(), "");
 }
 
 #[test]
-fn the_list_goes_to_a_note_in_another_file_and_changes_it() {
+fn the_list_goes_to_a_comment_in_another_file_and_changes_it() {
     let mut s = Session::start("go");
     s.keys("Vj").keys("aOne\r").keys("\x1b").keys("f").keys("a").keys("V").keys("aTwo\r");
     s.keys("A").keys("k").keys("\r");
     let on = |s: &Session| std::fs::read_to_string(s.dir.join("trace.log")).unwrap().matches("mark file opened").count();
     assert_eq!(on(&s), 2, "the link, then back to the plan");
-    // The note's text is selected there, so another note goes on the same place.
+    // The comment's text is selected there, so another comment goes on the same place.
     s.keys("aThree\r").keys("A").keys("e").keys("!\r").keys("\x1b");
     assert_eq!(s.quit(), "## plan.md:3-4\n> We store sessions in Redis.\n\nOne\n\n## plan.md:3-4\n> We store sessions in Redis.\n\nThree!\n\n## a.rs:1\n> fn a() {}\n\nTwo\n");
 }
 
 #[test]
-fn the_list_goes_to_the_right_note_in_a_file_that_changed() {
+fn the_list_goes_to_the_right_comment_in_a_file_that_changed() {
     let mut s = Session::start("swap");
     std::fs::write(s.dir.join("a.rs"), "use postgres for users\nkeep logs for a week\nstore sessions in redis\n").unwrap();
     s.keys("f").keys("a").keys("Vj").keys("aLogs\r").keys("j").keys("aRedis\r").keys("\x1b").keys("\x7f");
@@ -137,7 +137,7 @@ fn the_list_goes_to_the_right_note_in_a_file_that_changed() {
 }
 
 #[test]
-fn deleted_notes_come_back_where_they_were() {
+fn deleted_comments_come_back_where_they_were() {
     let mut s = Session::start("undo");
     s.keys("V").keys("aOne\r").keys("j").keys("aTwo\r");
     s.keys("A").keys("X").keys("u").keys("x").keys("x").keys("u").keys("\x1b");
@@ -145,14 +145,14 @@ fn deleted_notes_come_back_where_they_were() {
 }
 
 #[test]
-fn text_not_saved_is_there_when_the_note_opens_again() {
+fn text_not_saved_is_there_when_the_comment_opens_again() {
     let mut s = Session::start("kept");
-    s.keys("Vj").keys("ahalf a\x1b").keys("a").keys(" note\r");
-    assert_eq!(s.quit(), "## plan.md:3-4\n> We store sessions in Redis.\n\nhalf a note\n");
+    s.keys("Vj").keys("ahalf a\x1b").keys("a").keys(" comment\r");
+    assert_eq!(s.quit(), "## plan.md:3-4\n> We store sessions in Redis.\n\nhalf a comment\n");
 }
 
 #[test]
-fn a_note_on_found_text_or_on_words_picked_from_it() {
+fn a_comment_on_found_text_or_on_words_picked_from_it() {
     let mut s = Session::start("found");
     s.keys("/redis\r").keys("aWhy?\r").keys("v").keys("bb").keys("aA\r");
     s.keys("v").keys("b").keys("o").keys("w").keys("aB\r");
@@ -176,7 +176,7 @@ fn the_next_match_takes_the_selection() {
     assert!(out.contains("\n> ons\n"), "{out}");
 }
 
-/// The list shows each note's place on the page, and both ways out of it leave the reader where they were.
+/// The list shows each comment's place on the page, and both ways out of it leave the reader where they were.
 #[test]
 fn the_list_moves_the_page_and_closing_it_goes_back() {
     let plan: String = (1..=90).map(|i| format!("Line {i} of the plan, with enough words in it to wrap once the list takes some of the width from the page.\n\n")).collect();
@@ -191,7 +191,7 @@ fn the_list_moves_the_page_and_closing_it_goes_back() {
 }
 
 #[test]
-fn a_click_picks_a_note_and_a_note_can_go_beside_it() {
+fn a_click_picks_a_comment_and_a_comment_can_go_beside_it() {
     let mut s = Session::start("click");
     s.keys("V").keys("aOne\r").keys("j").keys("aTwo\r");
     s.keys("A").keys("\x1b[<0;5;4M\x1b[<0;5;4m").keys("aOne more\r").keys("k").keys("x").keys("\x1b");
@@ -204,7 +204,7 @@ fn a_narrow_window_has_no_list_and_closes_an_open_one() {
     let mut s = Session::with("narrow", &plan, 100);
     s.keys("G").keys("V").keys("aLast\r").keys("\x1b").keys("gg").keys("A");
     resize(&s.v.tty, libc::winsize { ws_row: 40, ws_col: 45, ws_xpixel: 405, ws_ypixel: 760 });
-    let told = |s: &Session| String::from_utf8_lossy(&s.v.out.lock().unwrap()).matches("Needs 50 columns").count();
+    let told = |s: &Session| String::from_utf8_lossy(&s.v.out.lock().unwrap()).matches("need 50 columns").count();
     until("the list stayed open", || told(&s) > 0);
     s.v.tty.settle();
     let before = told(&s);
@@ -215,7 +215,7 @@ fn a_narrow_window_has_no_list_and_closes_an_open_one() {
 }
 
 #[test]
-fn a_note_on_standard_input_is_found_again_from_another_file() {
+fn a_comment_on_standard_input_is_found_again_from_another_file() {
     let mut s = Session::run("stdin", PLAN, 100, "cat plan.md | \"$0\" - > out.md");
     s.keys("V").keys("aOne\r").keys("\x1b").keys("f").keys("a");
     s.keys("A").keys("\r").keys("aTwo\r");
@@ -223,7 +223,7 @@ fn a_note_on_standard_input_is_found_again_from_another_file() {
 }
 
 #[test]
-fn a_note_goes_on_what_was_picked_last() {
+fn a_comment_goes_on_what_was_picked_last() {
     let mut s = Session::start("last");
     s.keys("V").keys("aRow\r").keys("/redis\r").keys("aMatch\r").keys("\x1b").keys("\x1b");
     let drag = "\x1b[<0;4;5M\x1b[<32;60;5M\x1b[<0;60;5m";
@@ -241,7 +241,7 @@ fn a_cursor_left_behind_starts_again_on_the_screen() {
 }
 
 #[test]
-fn a_note_on_deleted_text_marks_nothing_else() {
+fn a_comment_on_deleted_text_marks_nothing_else() {
     let plan = "alpha\n\nbeta\n\ngamma\n";
     let mut s = Session::with("deleted", plan, 100);
     s.keys("Vj").keys("aBeta\r").keys("\x1b");

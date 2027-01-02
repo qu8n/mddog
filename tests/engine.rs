@@ -1702,7 +1702,7 @@ fn lines_of(e: &Engine, word: &str) -> Option<(u32, u32)> {
 
 #[test]
 fn a_selection_knows_its_source_lines() {
-    let src = "# Plan\n\nStore **buckets** in Redis so that\neach *instance* sees the same\ncounts after a restart.\n\n- first item\n- second item that is written\n  over two lines\n  - nested\n\n```rust\nlet alpha = 1;\nlet beta = 2;\n```\n\n| Name | Note |\n|------|------|\n| gamma | delta |\n\n> quoted\n> words\n\nLast[^b] one[^a].\n\n[^a]: Early note.\n[^b]: Late note\n    on two lines.\n";
+    let src = "# Plan\n\nStore **buckets** in Redis so that\neach *instance* sees the same\ncounts after a restart.\n\n- first item\n- second item that is written\n  over two lines\n  - nested\n\n```rust\nlet alpha = 1;\nlet beta = 2;\n```\n\n| Name | Comment |\n|------|------|\n| gamma | delta |\n\n> quoted\n> words\n\nLast[^b] one[^a].\n\n[^a]: Early comment.\n[^b]: Late comment\n    on two lines.\n";
     let e = engine(src);
     assert_eq!(e.selection_lines(), None);
     for (word, want) in [
@@ -1967,52 +1967,52 @@ fn pictures_stay_out_of_search_and_copies() {
     assert_eq!(e.selection_text().trim_end(), "one two\na\tb\tc\nx\t\tz\nend");
 }
 
-/// Selects the first `word` and returns it as a note keeps it.
-fn noted(e: &Engine, word: &str, nth: usize) -> mddog::render::engine::Noted {
+/// Selects the first `word` and returns it as a comment keeps it.
+fn commented(e: &Engine, word: &str, nth: usize) -> mddog::render::engine::Commented {
     let [x, y, w, h] = e.search(word, None)[nth][0];
     e.select(Select::Range(x + 1.0, y + h / 2.0, x + w - 1.0, y + h / 2.0));
     e.selected().unwrap()
 }
 
 #[test]
-fn noted_text_is_found_again_after_a_new_layout() {
+fn commented_text_is_found_again_after_a_new_layout() {
     let src = "# One\n\nred blue red\nblue red\n\n<details><summary>More</summary>\n\ninside\n\n</details>\n";
     let e = engine(src);
-    let third = noted(&e, "red", 2);
+    let third = commented(&e, "red", 2);
     assert_eq!((third.lines, third.text.as_str(), third.at), ((3, 4), "red", 18));
     let boxed = |e: &Engine| {
-        e.select(Select::Noted(0));
+        e.select(Select::Commented(0));
         (e.selection_text(), e.selection_extent())
     };
     let want = (e.selection_text(), e.selection_extent());
     let [x, y, w, h] = e.search("red", None)[2][0];
-    assert_eq!(e.set_noted(vec![third.clone()]).len(), 1);
-    assert_eq!((boxed(&e), e.noted_extents()), (want.clone(), vec![want.1]));
-    assert_eq!((e.noted_under(x + w / 2.0, y + h / 2.0), e.noted_under(x - 20.0, y + h / 2.0)), (Some(0), None));
+    assert_eq!(e.set_commented(vec![third.clone()]).len(), 1);
+    assert_eq!((boxed(&e), e.commented_extents()), (want.clone(), vec![want.1]));
+    assert_eq!((e.commented_under(x + w / 2.0, y + h / 2.0), e.commented_under(x - 20.0, y + h / 2.0)), (Some(0), None));
 
     let narrow = Frame { width: e.frame().width / 2.0, ..e.frame() };
     e.lay_out(narrow);
     let [_, y, ..] = e.search("red", None)[2][0];
-    assert_eq!(e.noted_extents()[0].unwrap().0, y, "the third one still");
+    assert_eq!(e.commented_extents()[0].unwrap().0, y, "the third one still");
 
     // Words that are gone leave the mark on their rows, and ones in a closed section on its summary.
-    let gone = mddog::render::engine::Noted { text: "green".into(), ..third };
-    let inside = mddog::render::engine::Noted { lines: (8, 8), text: "inside".into(), ..Default::default() };
-    e.set_noted(vec![gone, inside]);
+    let gone = mddog::render::engine::Commented { text: "green".into(), ..third };
+    let inside = mddog::render::engine::Commented { lines: (8, 8), text: "inside".into(), ..Default::default() };
+    e.set_commented(vec![gone, inside]);
     assert_eq!(boxed(&e).0, "red blue red blue red");
-    e.select(Select::Noted(1));
+    e.select(Select::Commented(1));
     assert_eq!(e.selection_text(), "More");
-    assert_eq!(e.set_noted(vec![]).len(), 2, "the old marks are drawn over");
-    assert_eq!(e.noted_extents(), vec![]);
+    assert_eq!(e.set_commented(vec![]).len(), 2, "the old marks are drawn over");
+    assert_eq!(e.commented_extents(), vec![]);
 }
 
 #[test]
-fn a_note_tints_its_text_and_draws_a_bar() {
+fn a_comment_tints_its_text_and_draws_a_bar() {
     let e = engine("above\n\nplain words\n\n![A dot](diagram.svg)\n");
     let shot = |e: &Engine| e.snapshot(0.0, e.layout().height, 1.0, |n| Some(vec![0u8; n])).unwrap();
     let [x, y, w, h] = e.search("words", None)[0][0];
     let before = shot(&e);
-    e.set_noted(vec![noted(&e, "words", 0)]);
+    e.set_commented(vec![commented(&e, "words", 0)]);
     e.select(Select::Clear);
     let after = shot(&e);
     let changed: Vec<(f64, f64)> =
@@ -2020,7 +2020,7 @@ fn a_note_tints_its_text_and_draws_a_bar() {
     assert!(changed.iter().all(|p| p.1 >= y - 1.0 && p.1 <= y + h + 1.0), "only its row changes");
     assert!(changed.iter().any(|p| p.0 < 24.0) && changed.iter().any(|p| p.0 > x && p.0 < x + w));
     assert!(!changed.iter().any(|p| p.0 > 24.0 && p.0 < x - 1.0), "the word before it stays");
-    e.set_noted(vec![]);
+    e.set_commented(vec![]);
     assert!(shot(&e).rgba == before.rgba);
 }
 
@@ -2051,15 +2051,15 @@ fn a_quote_tells_one_picture_from_another() {
 }
 
 #[test]
-fn a_listed_note_scrolls_its_wide_block_to_its_words() {
+fn a_listed_comment_scrolls_its_wide_block_to_its_words() {
     let e = engine(&format!("```\n{} far end\n```\n", "x ".repeat(200)));
-    let far = noted(&e, "far", 0);
+    let far = commented(&e, "far", 0);
     e.select(Select::WholeRows);
     let row = e.selected().unwrap();
     e.search_clear();
-    e.set_noted(vec![far, row]);
+    e.set_commented(vec![far, row]);
     let listed = |i| {
-        e.select(Select::Noted(i));
+        e.select(Select::Commented(i));
         e.code_positions()[0]
     };
     e.code_restore(&[0.0]);

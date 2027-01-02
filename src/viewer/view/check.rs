@@ -36,14 +36,14 @@ impl Viewer {
             assert_eq!(self.app.matches, self.match_rows(), "the match counter counts other matches");
             assert!(self.app.current < self.matches.len().max(1), "the current match is gone");
         }
-        assert!(self.app.note_list.is_some() || self.notes_from.is_none(), "a place to go back to from a closed notes list");
-        assert!(self.app.note_list.is_none_or(|at| at < self.app.notes.list.len().max(1)), "the notes list is on a note that is gone");
+        assert!(self.app.comment_list.is_some() || self.comments_from.is_none(), "a place to go back to from a closed comments list");
+        assert!(self.app.comment_list.is_none_or(|at| at < self.app.comments.list.len().max(1)), "the comments list is on a comment that is gone");
         assert_eq!(self.app.selected, self.engine.has_selection(), "the hints for a selection that isn't there");
-        let noted = self.app.noted.clone();
-        self.place_notes();
-        assert_eq!(self.app.noted, noted, "notes marked in the contents where an old layout had them");
-        let file = self.note_file();
-        assert_eq!(self.engine.noted_extents().len(), self.app.notes.on(&file).count(), "a mark for a note that is gone, or none for a new one");
+        let commented = self.app.commented.clone();
+        self.place_comments();
+        assert_eq!(self.app.commented, commented, "comments marked in the contents where an old layout had them");
+        let file = self.comment_file();
+        assert_eq!(self.engine.commented_extents().len(), self.app.comments.on(&file).count(), "a mark for a comment that is gone, or none for a new one");
         if covered {
             return;
         }

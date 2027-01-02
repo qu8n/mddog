@@ -176,7 +176,7 @@ fn walk(name: &str, version: &str, env: &[(&str, &str)]) {
     w.keys("\t").fresh();
     w.keys("\x7f").keys("gg").fresh();
     w.keys("T").keys("j").keys("\x1b").fresh();
-    // Notes: rows selected with the keys, a reload under an open prompt, and the list.
+    // Comments: rows selected with the keys, a reload under an open prompt, and the list.
     w.keys("V").keys("jjjJK").keys("aWhy?").resize(100, 40, (9, 19)).keys(" Say so\r").fresh();
     w.keys("V").keys("GGj").keys("K").keys("a").save("a.md", &format!("new\n\n{long}")).keys("Late\r");
     w.keys("A").keys("k").resize(90, 35, (9, 19)).keys("\x1b").fresh();

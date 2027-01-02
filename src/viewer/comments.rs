@@ -1,4 +1,4 @@
-//! The reader's notes on parts of a page, as Markdown for a person or an agent to act on.
+//! The reader's comments on parts of a page, as Markdown for a person or an agent to act on.
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -6,10 +6,10 @@ use std::time::{Duration, Instant};
 
 use similar::{Algorithm, DiffOp, TextDiff, capture_diff_slices_deadline};
 
-use crate::render::engine::Noted;
+use crate::render::engine::Commented;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Note {
+pub struct Comment {
     /// The file as the reader knows it: from the current directory, or in full outside it.
     pub file: String,
     pub path: PathBuf,
@@ -18,13 +18,13 @@ pub struct Note {
     pub stdin: bool,
     pub quote: String,
     pub text: String,
-    pub on: Noted,
-    /// The file's text when it was written, and its lines there. `Notes::begin` fills them in.
+    pub on: Commented,
+    /// The file's text when it was written, and its lines there. `Comments::begin` fills them in.
     pub src: Rc<str>,
     pub from: (u32, u32),
 }
 
-impl Note {
+impl Comment {
     pub fn place(&self) -> String {
         format!("{}:{}", self.file, self.lines())
     }
@@ -34,47 +34,47 @@ impl Note {
         if first == last { first.to_string() } else { format!("{first}-{last}") }
     }
 
-    fn same_place(&self, other: &Note) -> bool {
+    fn same_place(&self, other: &Comment) -> bool {
         self.file == other.file && self.on == other.on
     }
 }
 
 #[derive(Default)]
-pub struct Notes {
-    /// By file, in the order the files got their first note, then by place on the page.
-    pub list: Vec<Note>,
-    pub draft: Option<Note>,
-    /// The note in the list that the prompt changes.
+pub struct Comments {
+    /// By file, in the order the files got their first comment, then by place on the page.
+    pub list: Vec<Comment>,
+    pub draft: Option<Comment>,
+    /// The comment in the list that the prompt changes.
     editing: Option<usize>,
-    /// The note saved, edited, brought back or gone to last.
+    /// The comment saved, edited, brought back or gone to last.
     pub last: usize,
-    /// What was typed for a note and not saved.
-    kept: Option<Note>,
+    /// What was typed for a comment and not saved.
+    kept: Option<Comment>,
     /// What each delete took, with the places in the list to put it back at.
-    deleted: Vec<Vec<(usize, Note)>>,
-    /// Each file with a note, as it was when the lines of its notes were last right.
+    deleted: Vec<Vec<(usize, Comment)>>,
+    /// Each file with a comment, as it was when the lines of its comments were last right.
     seen: HashMap<String, String>,
 }
 
-impl Notes {
+impl Comments {
     pub fn is_empty(&self) -> bool {
         self.list.is_empty() && self.draft.is_none() && self.kept.is_none() && self.deleted.is_empty()
     }
 
     /// Returns the text to start the prompt with: what was typed here before and not saved.
-    pub fn begin(&mut self, note: Note, src: &str) -> String {
-        self.seen.insert(note.file.clone(), src.to_string());
-        let src = self.list.iter().find(|n| n.file == note.file && *n.src == *src).map_or_else(|| src.into(), |n| n.src.clone());
-        let note = Note { src, from: note.on.lines, ..note };
-        let text = self.kept.take_if(|k| k.same_place(&note)).map_or_else(String::new, |k| k.text);
-        (self.draft, self.editing) = (Some(note), None);
+    pub fn begin(&mut self, comment: Comment, src: &str) -> String {
+        self.seen.insert(comment.file.clone(), src.to_string());
+        let src = self.list.iter().find(|n| n.file == comment.file && *n.src == *src).map_or_else(|| src.into(), |n| n.src.clone());
+        let comment = Comment { src, from: comment.on.lines, ..comment };
+        let text = self.kept.take_if(|k| k.same_place(&comment)).map_or_else(String::new, |k| k.text);
+        (self.draft, self.editing) = (Some(comment), None);
         text
     }
 
     pub fn edit(&mut self, at: usize) -> Option<String> {
-        let note = self.list.get(at)?.clone();
-        let text = note.text.clone();
-        (self.draft, self.editing) = (Some(note), Some(at));
+        let comment = self.list.get(at)?.clone();
+        let text = comment.text.clone();
+        (self.draft, self.editing) = (Some(comment), Some(at));
         Some(text)
     }
 
@@ -82,32 +82,32 @@ impl Notes {
         self.editing.is_some()
     }
 
-    /// False when there is nothing to save, which leaves an edited note as it was.
+    /// False when there is nothing to save, which leaves an edited comment as it was.
     pub fn save(&mut self, text: &str) -> bool {
         let editing = self.editing.take();
-        let Some(note) = self.draft.take().filter(|_| !text.trim().is_empty()) else { return false };
-        let note = Note { text: text.trim().to_string(), ..note };
+        let Some(comment) = self.draft.take().filter(|_| !text.trim().is_empty()) else { return false };
+        let comment = Comment { text: text.trim().to_string(), ..comment };
         self.last = match editing {
             Some(at) => {
-                self.list[at] = note;
+                self.list[at] = comment;
                 at
             }
             None => {
-                let key = |n: &Note| (n.on.lines, n.on.at);
-                let after = self.list.iter().rposition(|n| n.file == note.file && key(n) <= key(&note)).map(|i| i + 1);
-                let at = after.or_else(|| self.list.iter().position(|n| n.file == note.file)).unwrap_or(self.list.len());
-                self.list.insert(at, note);
+                let key = |n: &Comment| (n.on.lines, n.on.at);
+                let after = self.list.iter().rposition(|n| n.file == comment.file && key(n) <= key(&comment)).map(|i| i + 1);
+                let at = after.or_else(|| self.list.iter().position(|n| n.file == comment.file)).unwrap_or(self.list.len());
+                self.list.insert(at, comment);
                 at
             }
         };
         true
     }
 
-    /// Keeps `text` for the next note at the same place. True when there was some to keep.
+    /// Keeps `text` for the next comment at the same place. True when there was some to keep.
     pub fn cancel(&mut self, text: String) -> bool {
         let editing = self.editing.take().is_some();
-        let Some(note) = self.draft.take().filter(|_| !editing && !text.trim().is_empty()) else { return false };
-        self.kept = Some(Note { text, ..note });
+        let Some(comment) = self.draft.take().filter(|_| !editing && !text.trim().is_empty()) else { return false };
+        self.kept = Some(Comment { text, ..comment });
         true
     }
 
@@ -115,9 +115,9 @@ impl Notes {
         if at >= self.list.len() {
             return None;
         }
-        let note = self.list.remove(at);
-        let place = note.place();
-        self.deleted.push(vec![(at, note)]);
+        let comment = self.list.remove(at);
+        let place = comment.place();
+        self.deleted.push(vec![(at, comment)]);
         Some(place)
     }
 
@@ -129,12 +129,12 @@ impl Notes {
 
     pub fn undo(&mut self) -> Option<String> {
         let back = self.deleted.pop()?;
-        let what = if let [(_, n)] = &back[..] { format!("the note on {}", n.place()) } else { count(back.len()) };
+        let what = if let [(_, n)] = &back[..] { format!("the comment on {}", n.place()) } else { count(back.len()) };
         self.last = back.first()?.0.min(self.list.len());
-        for (at, note) in back {
-            self.list.insert(at.min(self.list.len()), note);
+        for (at, comment) in back {
+            self.list.insert(at.min(self.list.len()), comment);
         }
-        // Notes written since the delete moved the places.
+        // Comments written since the delete moved the places.
         self.sort();
         Some(what)
     }
@@ -143,16 +143,16 @@ impl Notes {
         !self.deleted.is_empty()
     }
 
-    pub fn on(&self, file: &str) -> impl Iterator<Item = (usize, &Note)> {
+    pub fn on(&self, file: &str) -> impl Iterator<Item = (usize, &Comment)> {
         self.list.iter().enumerate().filter(move |(_, n)| n.file == file)
     }
 
-    /// Moves the notes on `file` to where their lines went in `src`, its text now. Returns each note's new place in
+    /// Moves the comments on `file` to where their lines went in `src`, its text now. Returns each comment's new place in
     /// the list.
     pub fn follow(&mut self, file: &str, src: &str) -> Vec<usize> {
         let Some(seen) = self.seen.get_mut(file).filter(|s| *s != src) else { return (0..self.list.len()).collect() };
         *seen = src.to_string();
-        // Lines come from the text the note was written on, so they are right again once an edit is undone.
+        // Lines come from the text the comment was written on, so they are right again once an edit is undone.
         let mut edits = HashMap::new();
         let new = lines(src);
         // A file written anew has nothing to find, and looking would hold up its reload.
@@ -170,7 +170,7 @@ impl Notes {
         self.sort()
     }
 
-    /// Puts the list back in order. Returns each note's new place in it.
+    /// Puts the list back in order. Returns each comment's new place in it.
     fn sort(&mut self) -> Vec<usize> {
         let mut files: Vec<&str> = vec![];
         for n in &self.list {
@@ -185,7 +185,7 @@ impl Notes {
         });
         let mut to = vec![0; order.len()];
         order.iter().enumerate().for_each(|(at, &i)| to[i] = at);
-        let mut list: Vec<(usize, Note)> = to.iter().copied().zip(std::mem::take(&mut self.list)).collect();
+        let mut list: Vec<(usize, Comment)> = to.iter().copied().zip(std::mem::take(&mut self.list)).collect();
         list.sort_by_key(|n| n.0);
         self.list = list.into_iter().map(|n| n.1).collect();
         self.last = to.get(self.last).copied().unwrap_or(self.last);
@@ -257,55 +257,55 @@ fn lines(text: &str) -> Vec<&str> {
 }
 
 fn count(n: usize) -> String {
-    if n == 1 { "1 note".into() } else { format!("{n} notes") }
+    if n == 1 { "1 comment".into() } else { format!("{n} comments") }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn note(file: &str, lines: (u32, u32), quote: &str) -> Note {
-        Note { file: file.into(), quote: quote.into(), on: Noted { lines, ..Noted::default() }, ..Note::default() }
+    fn comment(file: &str, lines: (u32, u32), quote: &str) -> Comment {
+        Comment { file: file.into(), quote: quote.into(), on: Commented { lines, ..Commented::default() }, ..Comment::default() }
     }
 
     #[test]
-    fn notes_print_as_markdown_with_their_place_and_quote() {
-        let mut n = Notes::default();
-        n.begin(note("plan.md", (4, 6), "one\n\ntwo\x1b[2J\n"), "");
+    fn comments_print_as_markdown_with_their_place_and_quote() {
+        let mut n = Comments::default();
+        n.begin(comment("plan.md", (4, 6), "one\n\ntwo\x1b[2J\n"), "");
         assert!(n.save("  Why not Postgres? "));
-        n.begin(note("b\n.md", (21, 21), "Rollout\t2 weeks"), "");
+        n.begin(comment("b\n.md", (21, 21), "Rollout\t2 weeks"), "");
         assert!(n.save("Too short."));
         assert_eq!(n.markdown(), "## plan.md:4-6\n> one\n>\n> two[2J\n\nWhy not Postgres?\n\n## b .md:21\n> Rollout\t2 weeks\n\nToo short.\n");
-        assert_eq!(n.count(), "2 notes");
+        assert_eq!(n.count(), "2 comments");
     }
 
     #[test]
-    fn an_empty_note_is_not_saved() {
-        let mut n = Notes::default();
-        n.begin(note("a.md", (1, 1), "a"), "a\n");
+    fn an_empty_comment_is_not_saved() {
+        let mut n = Comments::default();
+        n.begin(comment("a.md", (1, 1), "a"), "a\n");
         assert!(!n.save("  ") && n.list.is_empty() && n.draft.is_none());
     }
 
     #[test]
-    fn notes_move_with_their_lines_in_their_own_file() {
-        let mut n = Notes::default();
-        n.begin(note("a.md", (2, 3), "b c"), "a\nb\nc\n");
+    fn comments_move_with_their_lines_in_their_own_file() {
+        let mut n = Comments::default();
+        n.begin(comment("a.md", (2, 3), "b c"), "a\nb\nc\n");
         n.save("x");
-        n.begin(note("b.md", (2, 2), "b"), "a\nb\n");
+        n.begin(comment("b.md", (2, 2), "b"), "a\nb\n");
         n.save("y");
-        n.begin(note("a.md", (1, 1), "a"), "a\nb\nc\n");
+        n.begin(comment("a.md", (1, 1), "a"), "a\nb\nc\n");
         n.follow("a.md", "new\nnew\na\nb\nc\n");
         n.follow("a.md", "new\na\nb\nc\n");
         assert_eq!((n.list[0].on.lines, n.list[1].on.lines, n.draft.as_ref().unwrap().on.lines), ((3, 4), (2, 2), (2, 2)));
     }
 
     #[test]
-    fn an_undo_after_a_new_note_keeps_the_order() {
+    fn an_undo_after_a_new_comment_keeps_the_order() {
         let mut n = three();
         n.delete(0);
         n.delete(1);
         for line in [1, 9] {
-            n.begin(note("a.md", (line, line), "q"), "");
+            n.begin(comment("a.md", (line, line), "q"), "");
             n.save("new");
         }
         n.undo();
@@ -314,14 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn notes_keep_to_their_lines_through_any_edit_and_its_undo() {
+    fn comments_keep_to_their_lines_through_any_edit_and_its_undo() {
         let old = "one\ntwo\nthree\n\nlast\n";
-        let mut n = Notes::default();
+        let mut n = Comments::default();
         for line in [1, 2, 3, 5] {
-            n.begin(note("a.md", (line, line), "q"), old);
+            n.begin(comment("a.md", (line, line), "q"), old);
             n.save("x");
         }
-        assert!(Rc::ptr_eq(&n.list[0].src, &n.list[3].src), "one copy of the page for all its notes");
+        assert!(Rc::ptr_eq(&n.list[0].src, &n.list[3].src), "one copy of the page for all its comments");
         let mut after = |src: &str| {
             n.follow("a.md", src);
             n.list.iter().map(|n| if n.on.gone { 0 } else { n.on.lines.0 }).collect::<Vec<_>>()
@@ -333,10 +333,10 @@ mod tests {
     }
 
     #[test]
-    fn a_note_follows_its_words_when_lines_around_it_come_and_go() {
+    fn a_comment_follows_its_words_when_lines_around_it_come_and_go() {
         let to = |old: &str, line: u32, new: &str| {
-            let mut n = Notes::default();
-            n.begin(note("a.md", (line, line), "q"), old);
+            let mut n = Comments::default();
+            n.begin(comment("a.md", (line, line), "q"), old);
             n.save("x");
             n.follow("a.md", new);
             (!n.list[0].on.gone).then_some(n.list[0].on.lines.0)
@@ -353,11 +353,11 @@ mod tests {
     }
 
     #[test]
-    fn a_note_stays_on_a_paragraph_that_wraps_anew() {
+    fn a_comment_stays_on_a_paragraph_that_wraps_anew() {
         let (long, short) = ("# T\n\nWe will store sessions in Redis for a day.\n\nend\n", "# T\n\nWe will store\nsessions in Redis\nfor a day.\n\nend\n");
         let to = |old: &str, lines: (u32, u32), new: &str| {
-            let mut n = Notes::default();
-            n.begin(note("a.md", lines, "q"), old);
+            let mut n = Comments::default();
+            n.begin(comment("a.md", lines, "q"), old);
             n.save("x");
             n.follow("a.md", new);
             (n.list[0].on.gone, n.list[0].on.lines)
@@ -368,14 +368,14 @@ mod tests {
     }
 
     #[test]
-    fn a_reload_keeps_the_list_in_order_and_on_the_same_note() {
-        let mut n = Notes::default();
+    fn a_reload_keeps_the_list_in_order_and_on_the_same_comment() {
+        let mut n = Comments::default();
         for (line, text) in [(1, "one"), (2, "two")] {
-            n.begin(note("a.md", (line, line), "q"), "alpha\nbeta\n");
+            n.begin(comment("a.md", (line, line), "q"), "alpha\nbeta\n");
             n.save(text);
         }
         n.edit(0);
-        // Each note is from a text with only its own line, so neither line is lost when the two swap places.
+        // Each comment is from a text with only its own line, so neither line is lost when the two swap places.
         n.list[0].src = "alpha\n".into();
         n.list[1].src = "beta\n".into();
         n.list[1].from = (1, 1);
@@ -384,21 +384,21 @@ mod tests {
         assert!(n.save("one!") && n.list[1].text == "one!");
     }
 
-    fn three() -> Notes {
-        let mut n = Notes::default();
+    fn three() -> Comments {
+        let mut n = Comments::default();
         for (file, line) in [("a.md", 5), ("b.md", 1), ("a.md", 2)] {
-            n.begin(note(file, (line, line), "q"), "");
+            n.begin(comment(file, (line, line), "q"), "");
             n.save(&line.to_string());
         }
         n
     }
 
-    fn places(n: &Notes) -> Vec<String> {
-        n.list.iter().map(Note::place).collect()
+    fn places(n: &Comments) -> Vec<String> {
+        n.list.iter().map(Comment::place).collect()
     }
 
     #[test]
-    fn notes_list_in_page_order_within_each_file() {
+    fn comments_list_in_page_order_within_each_file() {
         let n = three();
         assert_eq!((places(&n), n.last), (vec!["a.md:2".into(), "a.md:5".into(), "b.md:1".into()], 0));
     }
@@ -412,7 +412,7 @@ mod tests {
         n.edit(1);
         assert!(!n.save(" ") && !n.editing());
         n.edit(1);
-        assert!(!n.cancel("half".into()), "a cancelled edit leaves the note as it was");
+        assert!(!n.cancel("half".into()), "a cancelled edit leaves the comment as it was");
         assert_eq!(n.list[1].text, "five");
     }
 
@@ -420,21 +420,21 @@ mod tests {
     fn each_undo_brings_back_one_delete() {
         let mut n = three();
         assert_eq!(n.delete(1).as_deref(), Some("a.md:5"));
-        assert_eq!((n.clear(), n.list.len()), ("2 notes".into(), 0));
-        assert_eq!((n.undo().as_deref(), n.list.len()), (Some("2 notes"), 2));
-        assert_eq!((n.undo().as_deref(), n.last), (Some("the note on a.md:5"), 1));
+        assert_eq!((n.clear(), n.list.len()), ("2 comments".into(), 0));
+        assert_eq!((n.undo().as_deref(), n.list.len()), (Some("2 comments"), 2));
+        assert_eq!((n.undo().as_deref(), n.last), (Some("the comment on a.md:5"), 1));
         assert_eq!((places(&n), n.undo(), n.delete(9)), (places(&three()), None, None));
     }
 
     #[test]
     fn text_not_saved_comes_back_at_its_place_only() {
-        let mut n = Notes::default();
-        n.begin(note("a.md", (2, 2), "b"), "a\nb\n");
+        let mut n = Comments::default();
+        n.begin(comment("a.md", (2, 2), "b"), "a\nb\n");
         assert!(n.cancel("half".into()));
-        assert_eq!(n.begin(note("a.md", (1, 1), "a"), "a\nb\n"), "");
+        assert_eq!(n.begin(comment("a.md", (1, 1), "a"), "a\nb\n"), "");
         assert!(!n.cancel(" ".into()));
         n.follow("a.md", "new\na\nb\n");
-        assert_eq!(n.begin(note("a.md", (3, 3), "b"), "new\na\nb\n"), "half");
-        assert_eq!(n.begin(note("a.md", (3, 3), "b"), "new\na\nb\n"), "", "only once");
+        assert_eq!(n.begin(comment("a.md", (3, 3), "b"), "new\na\nb\n"), "half");
+        assert_eq!(n.begin(comment("a.md", (3, 3), "b"), "new\na\nb\n"), "", "only once");
     }
 }

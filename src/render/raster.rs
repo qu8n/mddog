@@ -6,7 +6,7 @@ use crate::render::text::{BOLD, FontKey, Fonts};
 use crate::render::theme::{Rgb, Theme};
 use std::rc::Rc;
 
-const NOTE_TINT: f64 = 0.16;
+const COMMENT_TINT: f64 = 0.16;
 
 /// Things drawn over the page that are not part of the display list.
 #[derive(Default, Clone)]
@@ -14,9 +14,9 @@ pub struct Overlay {
     /// Highlight rects (page coordinates): (x, y, w, h, current)
     pub marks: Vec<(f32, f32, f32, f32, bool)>,
     pub sel: Vec<(f32, f32, f32, f32)>,
-    pub noted: Vec<(f32, f32, f32, f32, u16)>,
-    /// The top and bottom of each bar beside noted text.
-    pub note_bars: Vec<(f32, f32)>,
+    pub commented: Vec<(f32, f32, f32, f32, u16)>,
+    /// The top and bottom of each bar beside commented text.
+    pub comment_bars: Vec<(f32, f32)>,
     pub hoff: Vec<f32>,
     /// Hovered button index and the one that shows "Copied!".
     pub hover_btn: Option<usize>,
@@ -166,7 +166,7 @@ pub fn render_into(fonts: &mut Fonts, cx: &Ctx, top: f32, h: usize, w: usize, it
         ctx.restore();
     }
     // A tint, so pictures, code and links keep their look.
-    for &(x, y, w, hh, clip) in &cx.ov.noted {
+    for &(x, y, w, hh, clip) in &cx.ov.commented {
         if y > top + h as f32 || y + hh < top {
             continue;
         }
@@ -174,12 +174,12 @@ pub fn render_into(fonts: &mut Fonts, cx: &Ctx, top: f32, h: usize, w: usize, it
         if let Some(hs) = (clip as usize).checked_sub(1).and_then(|i| page.hscroll.get(i)) {
             ctx.clip(hs.x as f64, hs.y as f64, hs.w as f64, hs.h as f64);
         }
-        ctx.fill_color(cx.th.note, NOTE_TINT);
+        ctx.fill_color(cx.th.comment_mark, COMMENT_TINT);
         ctx.fill_rect(x as f64, y as f64, w as f64, hh as f64);
         ctx.restore();
     }
-    for &(from, to) in cx.ov.note_bars.iter().filter(|b| b.0 <= top + h as f32 && b.1 >= top) {
-        ctx.fill_color(cx.th.note, 1.0);
+    for &(from, to) in cx.ov.comment_bars.iter().filter(|b| b.0 <= top + h as f32 && b.1 >= top) {
+        ctx.fill_color(cx.th.comment_mark, 1.0);
         rrect(ctx, f64::from(page.left) - 10.0 * s, f64::from(from), 3.0 * s, f64::from(to - from), 1.5 * s);
         ctx.fill_path();
     }

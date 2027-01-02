@@ -10,11 +10,11 @@ use super::app::{self, Action, App, Change, Heading, OnClick, Picking};
 use super::cache::{Batch, Cache, Pixels, View};
 use super::chrome::{self, Chrome};
 use super::clipboard;
+use super::comments::Comment;
 use super::keys::Cmd;
 use super::kitty_order;
 use super::link::{self, Link};
 use super::loading::Loader;
-use super::notes::Note;
 use super::picker::{self, Area, Pick, Picker};
 use super::position;
 use super::preview::{self, Preview};
@@ -290,8 +290,8 @@ struct Visit {
 enum Land {
     Heading(String),
     Line(u32),
-    /// The note gone to last.
-    Note,
+    /// The comment gone to last.
+    Comment,
 }
 
 /// Where a page was, in its content rather than its rows, so a new layout can come back to it.
@@ -383,8 +383,8 @@ pub struct Viewer {
     future: Vec<Visit>,
     /// Where `render_doc` puts the page instead of the top.
     restore_at: Option<Place>,
-    /// Where the page was when the notes list opened. None at the top.
-    notes_from: Option<position::Anchor>,
+    /// Where the page was when the comments list opened. None at the top.
+    comments_from: Option<position::Anchor>,
     /// Where `render_doc` scrolls to on a page opened by a link.
     land_on: Option<Land>,
     /// The running glide and the position it last drew.
@@ -629,7 +629,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         history: Vec::new(),
         future: Vec::new(),
         restore_at: None,
-        notes_from: None,
+        comments_from: None,
         land_on: None,
     };
     let mut leftover = leftover;
@@ -641,7 +641,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         p.start_threads(leftover);
         p.event_loop();
         p.shutdown();
-        let code = p.print_notes();
+        let code = p.print_comments();
         std::mem::forget(p);
         return code;
     }
@@ -688,7 +688,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     p.start_threads(leftover);
     p.event_loop();
     p.shutdown();
-    let code = p.print_notes();
+    let code = p.print_comments();
     std::mem::forget(p);
     code
 }
@@ -961,8 +961,8 @@ impl Viewer {
                     }
                     Key::WheelUp(x, y) | Key::WheelDown(x, y) => {
                         let (col, row) = self.spot(x, y).cell;
-                        if self.region((col, row)) == Region::Sidebar && self.app.note_list.is_some() && !self.app.help && !self.app.expanded {
-                            let actions = self.app.note_step(matches!(k, Key::WheelDown(..)));
+                        if self.region((col, row)) == Region::Sidebar && self.app.comment_list.is_some() && !self.app.help && !self.app.expanded {
+                            let actions = self.app.comment_step(matches!(k, Key::WheelDown(..)));
                             return self.act_all(actions);
                         }
                         if self.region((col, row)) == Region::Sidebar && self.app.themes.is_some() && !self.app.help && !self.app.expanded {
@@ -1052,7 +1052,7 @@ impl Viewer {
             Action::Current(i) => {
                 let rects = self.engine.search_current(i);
                 self.invalidate(&rects);
-                // A selection from before the search would take the note meant for the match.
+                // A selection from before the search would take the comment meant for the match.
                 match self.app.picking {
                     Picking::Off | Picking::Rows => {
                         self.app.picking = Picking::Off;
@@ -1121,53 +1121,53 @@ impl Viewer {
                 false
             }
             Action::Selection(change) => self.change_selection(change),
-            Action::AddNote => self.add_note(),
-            Action::NoteSaved => {
-                // Rows stay selected, so the next note is one step away.
+            Action::AddComment => self.add_comment(),
+            Action::CommentSaved => {
+                // Rows stay selected, so the next comment is one step away.
                 if self.app.picking != Picking::Rows {
                     self.app.picking = Picking::Off;
                     self.select(Select::Clear);
                 }
-                self.app.note_list = self.app.note_list.map(|_| self.app.notes.last);
-                self.sync_notes();
-                self.copy_text(&self.app.notes.markdown());
-                let place = self.app.notes.list[self.app.notes.last].place();
-                self.notify(&format!("Saved the note on {place}. Copied {}", self.app.notes.count()));
-                self.show_note();
+                self.app.comment_list = self.app.comment_list.map(|_| self.app.comments.last);
+                self.sync_comments();
+                self.copy_text(&self.app.comments.markdown());
+                let place = self.app.comments.list[self.app.comments.last].place();
+                self.notify(&format!("Saved the comment on {place}. Copied {}", self.app.comments.count()));
+                self.show_comment();
                 true
             }
-            Action::NotesChanged(what) => {
-                self.sync_notes();
-                if !self.app.notes.list.is_empty() {
-                    self.copy_text(&self.app.notes.markdown());
+            Action::CommentsChanged(what) => {
+                self.sync_comments();
+                if !self.app.comments.list.is_empty() {
+                    self.copy_text(&self.app.comments.markdown());
                 }
                 self.notify(&what);
-                self.show_note();
+                self.show_comment();
                 true
             }
-            Action::OpenNotes if app::notes_width(self.size.cols) == 0 => {
-                self.app.note_list = None;
+            Action::OpenComments if app::comments_width(self.size.cols) == 0 => {
+                self.app.comment_list = None;
                 // The theme list may have just closed.
                 self.refit();
-                self.notify(&format!("Too narrow for notes. Needs {} columns", app::NOTES_MIN_COLS));
+                self.notify(&format!("Too narrow: comments need {} columns", app::COMMENTS_MIN_COLS));
                 true
             }
-            Action::OpenNotes => {
-                self.open_notes();
+            Action::OpenComments => {
+                self.open_comments();
                 true
             }
-            Action::CloseNotes => {
-                self.close_notes();
+            Action::CloseComments => {
+                self.close_comments();
                 true
             }
-            Action::ShowNote => {
-                self.show_note();
+            Action::ShowComment => {
+                self.show_comment();
                 true
             }
-            Action::GoToNote(at) => self.go_to_note(at),
-            Action::CopyNotes => {
-                self.copy_text(&self.app.notes.markdown());
-                self.notify(&format!("Copied {}", self.app.notes.count()));
+            Action::GoToComment(at) => self.go_to_comment(at),
+            Action::CopyComments => {
+                self.copy_text(&self.app.comments.markdown());
+                self.notify(&format!("Copied {}", self.app.comments.count()));
                 false
             }
             Action::Suspend => {
@@ -1368,9 +1368,9 @@ impl Viewer {
                     let actions = self.app.press(bind);
                     return self.act_all(actions);
                 }
-                if self.app.note_list.is_some() && region == Region::Sidebar {
-                    let Some(at) = self.chrome().note_at(usize::from(row) - 1) else { return false };
-                    let actions = self.app.pick_note(at);
+                if self.app.comment_list.is_some() && region == Region::Sidebar {
+                    let Some(at) = self.chrome().comment_at(usize::from(row) - 1) else { return false };
+                    let actions = self.app.pick_comment(at);
                     return self.act_all(actions);
                 }
                 if self.app.themes.is_some() && region == Region::Sidebar {
@@ -1557,7 +1557,7 @@ impl Viewer {
         self.engine.selection_extent().is_some_and(|(top, height)| self.app.visible_row(self.row_of(top)) || self.app.visible_row(self.row_of(top + height)))
     }
 
-    fn add_note(&mut self) -> bool {
+    fn add_comment(&mut self) -> bool {
         let Some(on) = self.engine.selected() else {
             self.app.picking = Picking::Rows;
             let shown = self.change_selection(Change::Rows);
@@ -1567,72 +1567,72 @@ impl Viewer {
             return shown;
         };
         let path = std::fs::canonicalize(&self.file).unwrap_or_else(|_| self.file.clone());
-        let note = Note { file: self.note_file(), path, code: self.code, stdin: self.stdin, quote: self.engine.selection_quote(), on, ..Note::default() };
-        self.app.start_note(note, &String::from_utf8_lossy(&self.stamp));
+        let comment = Comment { file: self.comment_file(), path, code: self.code, stdin: self.stdin, quote: self.engine.selection_quote(), on, ..Comment::default() };
+        self.app.start_comment(comment, &String::from_utf8_lossy(&self.stamp));
         self.draw_chrome();
         false
     }
 
-    fn sync_notes(&mut self) {
-        let file = self.note_file();
-        let rects = self.engine.set_noted(self.app.notes.on(&file).map(|(_, n)| n.on.clone()).collect());
+    fn sync_comments(&mut self) {
+        let file = self.comment_file();
+        let rects = self.engine.set_commented(self.app.comments.on(&file).map(|(_, n)| n.on.clone()).collect());
         let row = f64::from(self.cell_h) / self.scale;
         self.invalidate(&rects.into_iter().map(|r| [r[0], r[1] - row, r[2], r[3] + 2.0 * row]).collect::<Vec<_>>());
-        self.place_notes();
+        self.place_comments();
         self.stale_hover();
     }
 
-    fn place_notes(&mut self) {
-        let at = self.engine.noted_extents();
+    fn place_comments(&mut self) {
+        let at = self.engine.commented_extents();
         if at.is_empty() {
-            self.app.noted.clear();
+            self.app.commented.clear();
             return;
         }
-        let file = self.note_file();
-        let list: Vec<usize> = self.app.notes.on(&file).map(|(i, _)| i).collect();
-        let placed = |(k, (note, at)): (usize, (usize, Option<(f64, f64)>))| {
+        let file = self.comment_file();
+        let list: Vec<usize> = self.app.comments.on(&file).map(|(i, _)| i).collect();
+        let placed = |(k, (comment, at)): (usize, (usize, Option<(f64, f64)>))| {
             let (top, h) = at?;
-            Some(app::Placed { note, top: self.row_of(top), bottom: self.row_of(top + h), words: self.engine.noted_words(k) })
+            Some(app::Placed { comment, top: self.row_of(top), bottom: self.row_of(top + h), words: self.engine.commented_words(k) })
         };
-        self.app.noted = list.into_iter().zip(at).enumerate().filter_map(placed).collect();
+        self.app.commented = list.into_iter().zip(at).enumerate().filter_map(placed).collect();
     }
 
-    fn open_notes(&mut self) {
+    fn open_comments(&mut self) {
         self.app.picking = Picking::Off;
-        self.notes_from = self.anchor();
-        self.fit_page(self.notes_from);
-        self.show_note();
+        self.comments_from = self.anchor();
+        self.fit_page(self.comments_from);
+        self.show_comment();
     }
 
-    fn close_notes(&mut self) {
-        self.app.note_list = None;
+    fn close_comments(&mut self) {
+        self.app.comment_list = None;
         self.select(Select::Clear);
-        let from = self.notes_from.take();
+        let from = self.comments_from.take();
         self.fit_page(from);
     }
 
-    /// The listed note's place among the notes on this page.
+    /// The listed comment's place among the comments on this page.
     fn listed_here(&self) -> Option<usize> {
-        let at = self.app.note_list?;
-        self.app.notes.on(&self.note_file()).position(|(i, _)| i == at)
+        let at = self.app.comment_list?;
+        self.app.comments.on(&self.comment_file()).position(|(i, _)| i == at)
     }
 
-    fn show_note(&mut self) {
-        let Some(at) = self.app.note_list else { return };
-        self.app.note_top = self.chrome().notes_top();
-        self.select(self.listed_here().map_or(Select::Clear, Select::Noted));
-        if let Some(&app::Placed { top, bottom, .. }) = self.app.noted.iter().find(|n| n.note == at) {
+    fn show_comment(&mut self) {
+        let Some(at) = self.app.comment_list else { return };
+        self.app.comment_top = self.chrome().comments_top();
+        self.select(self.listed_here().map_or(Select::Clear, Select::Commented));
+        if let Some(&app::Placed { top, bottom, .. }) = self.app.commented.iter().find(|n| n.comment == at) {
             let actions = self.app.reveal(top, bottom);
             self.act_all(actions);
         }
     }
 
-    fn go_to_note(&mut self, at: usize) -> bool {
-        let Some(note) = self.app.notes.list.get(at).cloned() else { return false };
-        let here = note.file == self.note_file() && note.code == self.code;
+    fn go_to_comment(&mut self, at: usize) -> bool {
+        let Some(comment) = self.app.comments.list.get(at).cloned() else { return false };
+        let here = comment.file == self.comment_file() && comment.code == self.code;
         let bytes = match here {
             true => Ok(vec![]),
-            false => read_page(&note.path, note.code),
+            false => read_page(&comment.path, comment.code),
         };
         let bytes = match bytes {
             Ok(b) => b,
@@ -1641,20 +1641,20 @@ impl Viewer {
                 return false;
             }
         };
-        let place = note.place();
-        // A file that changed puts its notes in a new order as it loads, and `last` follows them.
-        self.app.notes.last = at;
-        self.close_notes();
+        let place = comment.place();
+        // A file that changed puts its comments in a new order as it loads, and `last` follows them.
+        self.app.comments.last = at;
+        self.close_comments();
         if !here {
-            self.open(note.path, bytes, Some(Land::Note), note.code, note.stdin);
+            self.open(comment.path, bytes, Some(Land::Comment), comment.code, comment.stdin);
         }
-        let at = self.app.notes.last;
-        let on_page = self.app.notes.on(&note.file).position(|(i, _)| i == at);
+        let at = self.app.comments.last;
+        let on_page = self.app.comments.on(&comment.file).position(|(i, _)| i == at);
         if let Some(i) = on_page {
             self.app.picking = Picking::Off;
-            self.select(Select::Noted(i));
+            self.select(Select::Commented(i));
         }
-        let Some(&app::Placed { top, bottom, .. }) = self.app.noted.iter().find(|n| n.note == at) else {
+        let Some(&app::Placed { top, bottom, .. }) = self.app.commented.iter().find(|n| n.comment == at) else {
             self.notify(&format!("Can't find {place} on the page"));
             return true;
         };
@@ -1664,9 +1664,9 @@ impl Viewer {
         true
     }
 
-    /// Has the terminal mark pasted text only while the note prompt is open.
+    /// Has the terminal mark pasted text only while the comment prompt is open.
     fn mark_pastes(&mut self) {
-        let on = self.app.notes.draft.is_some();
+        let on = self.app.comments.draft.is_some();
         if on != self.pastes_marked {
             self.pastes_marked = on;
             self.tty.write(if on { term::PASTE_ON } else { term::PASTE_OFF }.as_bytes());
@@ -1674,8 +1674,8 @@ impl Viewer {
         }
     }
 
-    /// The page's file as notes name it: from the current directory, or in full outside it.
-    fn note_file(&self) -> String {
+    /// The page's file as comments name it: from the current directory, or in full outside it.
+    fn comment_file(&self) -> String {
         if self.stdin {
             return self.name.clone();
         }
@@ -1685,16 +1685,16 @@ impl Viewer {
         file.strip_prefix(&cwd).unwrap_or(&file).display().to_string()
     }
 
-    /// Prints the notes, in case the clipboard has moved on. Returns the exit code.
-    fn print_notes(&self) -> i32 {
+    /// Prints the comments, in case the clipboard has moved on. Returns the exit code.
+    fn print_comments(&self) -> i32 {
         let mut out = std::io::stdout().lock();
-        if self.app.notes.list.is_empty() {
+        if self.app.comments.list.is_empty() {
             return 0;
         }
-        match out.write_all(self.app.notes.markdown().as_bytes()).and_then(|()| out.flush()) {
+        match out.write_all(self.app.comments.markdown().as_bytes()).and_then(|()| out.flush()) {
             Ok(()) => 0,
             Err(e) => {
-                eprintln!("mdd: can't write the notes: {}", crate::error::io(&e));
+                eprintln!("mdd: can't write the comments: {}", crate::error::io(&e));
                 1
             }
         }
@@ -1726,12 +1726,12 @@ impl Viewer {
         let (x, y) = if page { self.grid().point(spot, 0.5) } else { (-1.0, -1.0) };
         let (pointer, rects) = self.engine.hover(x, y);
         let url = if page { self.engine.link(x, y) } else { None };
-        let note = if page && url.is_none() { self.note_under(x, y) } else { None };
+        let comment = if page && url.is_none() { self.comment_under(x, y) } else { None };
         let url = url.map(|u| match self.terminal_click() {
             Some(click) if matches!(Link::of(&u), Some(Link::Open(_))) => format!("{click} opens {u}"),
             _ => u,
         });
-        if self.app.set_link_url(url.or(note)) {
+        if self.app.set_link_url(url.or(comment)) {
             self.draw_chrome();
         }
         self.set_pointer(match pointer {
@@ -1746,9 +1746,9 @@ impl Viewer {
         true
     }
 
-    fn note_under(&self, x: f64, y: f64) -> Option<String> {
-        let i = self.engine.noted_under(x, y)?;
-        self.app.notes.on(&self.note_file()).nth(i).map(|(_, n)| format!("Note: {}", n.text))
+    fn comment_under(&self, x: f64, y: f64) -> Option<String> {
+        let i = self.engine.commented_under(x, y)?;
+        self.app.comments.on(&self.comment_file()).nth(i).map(|(_, n)| format!("Comment: {}", n.text))
     }
 
     /// The page may have changed under the pointer, so the event loop hit-tests its last spot again.
@@ -2086,7 +2086,7 @@ impl Viewer {
     /// Waits for the page with a free status row.
     fn note_unknown_keys(&mut self) {
         let a = &self.app;
-        if !self.unknown_keys_due || self.listing || a.notice.is_some() || a.prompt.is_some() || a.help || a.note_list.is_some() || a.expanded || a.themes.is_some() {
+        if !self.unknown_keys_due || self.listing || a.notice.is_some() || a.prompt.is_some() || a.help || a.comment_list.is_some() || a.expanded || a.themes.is_some() {
             return;
         }
         self.unknown_keys_due = false;
@@ -2132,15 +2132,15 @@ impl Viewer {
         self.stamp = bytes;
         self.loaded = true;
         self.src = src;
-        if !self.app.notes.is_empty() {
-            let file = self.note_file();
-            self.app.follow_notes(&file, &String::from_utf8_lossy(&self.stamp));
-            self.sync_notes();
+        if !self.app.comments.is_empty() {
+            let file = self.comment_file();
+            self.app.follow_comments(&file, &String::from_utf8_lossy(&self.stamp));
+            self.sync_comments();
         }
         let line = position::line_map(&old_src, &self.src);
         let landing = self.land_on.take().and_then(|land| self.land_y(&land)).map_or(0, |y| self.px_of(y));
         let moved = |a: position::Anchor| position::Anchor { line: line(a.line), offset: a.offset };
-        self.notes_from = self.notes_from.map(moved);
+        self.comments_from = self.comments_from.map(moved);
         self.settle_at(anchor.map(moved), landing);
         self.restore_history(&history, line);
         if self.app.panel_cols(self.size.cols) != toc {
@@ -2230,9 +2230,9 @@ impl Viewer {
     /// when only a reload gives the right result: the file changed, the light or dark setting changed
     /// under a light and dark theme pair, a diagram is expanded, or a click or a selection changed the page.
     fn resize_in_place(&mut self) -> bool {
-        // What the notes list selected comes back with the new layout.
+        // What the comments list selected comes back with the new layout.
         let changed = self.touched || self.engine.has_selection();
-        (!changed || self.app.note_list.is_some()) && self.lay_out_at(self.anchor())
+        (!changed || self.app.comment_list.is_some()) && self.lay_out_at(self.anchor())
     }
 
     /// Lays the loaded page out with `at` at the top, for the caller to show. False when only a reload can.
@@ -2264,14 +2264,14 @@ impl Viewer {
         }
         self.phase = scroll_px % self.cell_h;
         let headings: Vec<Heading> = self.layout.headings.iter().map(|(l, t, y)| Heading { level: *l, title: t.clone(), row: self.row_of(*y) }).collect();
-        self.place_notes();
+        self.place_comments();
         self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.phase).div_ceil(self.cell_h), scroll_px / self.cell_h, &headings);
         self.rerun_search();
         if let Some(i) = self.listed_here() {
-            self.engine.reselect(Select::Noted(i));
+            self.engine.reselect(Select::Commented(i));
             self.app.selected = self.engine.has_selection();
         }
-        self.app.note_top = self.chrome().notes_top();
+        self.app.comment_top = self.chrome().comments_top();
         self.retile();
     }
 
@@ -2638,7 +2638,7 @@ impl Viewer {
                 if !self.resize_in_place() {
                     self.rerender_keep();
                 }
-                self.show_note();
+                self.show_comment();
                 self.show();
             }
             self.ask_scheme();
@@ -2647,10 +2647,10 @@ impl Viewer {
             self.act(Action::CloseThemes);
             self.notify(&format!("Too narrow for the theme list. It needs {} columns", app::TOC_MIN_COLS));
         }
-        if self.app.note_list.is_some() && app::notes_width(self.size.cols) == 0 {
-            self.close_notes();
+        if self.app.comment_list.is_some() && app::comments_width(self.size.cols) == 0 {
+            self.close_comments();
             self.show();
-            self.notify(&format!("Too narrow for notes. Needs {} columns", app::NOTES_MIN_COLS));
+            self.notify(&format!("Too narrow: comments need {} columns", app::COMMENTS_MIN_COLS));
         }
         let (poll, late) = image_wait(self.late, self.engine.pending_images(), Instant::now());
         if poll {
@@ -2847,9 +2847,9 @@ impl Viewer {
         match land {
             Land::Heading(id) => page_land_y(self.engine.anchor_y(id), id, &self.layout.blocks),
             Land::Line(n) => self.engine.code_line_y(0, *n),
-            Land::Note => {
-                let i = self.app.notes.on(&self.note_file()).position(|(i, _)| i == self.app.notes.last)?;
-                let (top, _) = self.engine.noted_extents().get(i).copied().flatten()?;
+            Land::Comment => {
+                let i = self.app.comments.on(&self.comment_file()).position(|(i, _)| i == self.app.comments.last)?;
+                let (top, _) = self.engine.commented_extents().get(i).copied().flatten()?;
                 Some((top - f64::from(app::MATCH_CONTEXT * self.cell_h) / self.scale).max(0.0))
             }
         }
@@ -2876,7 +2876,7 @@ impl Viewer {
 
     fn leave(&mut self, next: App) -> Visit {
         let place = Place { view: self.anchor(), history: self.history_anchors(), src: self.src.clone() };
-        self.notes_from = None;
+        self.comments_from = None;
         let mut app = self.replace_app(next);
         // Its timer runs on, so coming back would show it with none.
         app.clear_notice();

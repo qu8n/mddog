@@ -96,7 +96,7 @@ pub enum Select {
     Extend(Motion),
     SwapEnds,
     Match,
-    Noted(usize),
+    Commented(usize),
     /// Moves the end that moved last. Past one row, the other end moves, as in an editor.
     ExtendDown,
     ExtendUp,
@@ -104,7 +104,7 @@ pub enum Select {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Noted {
+pub struct Commented {
     /// The first and last source line, from 1.
     pub lines: (u32, u32),
     /// The text on the page, and how far into its lines it starts.
@@ -148,9 +148,9 @@ struct State {
     kept: Option<(usize, usize)>,
     /// The x that `Up` and `Down` aim for, so a short line doesn't pull them left.
     aim: Option<f32>,
-    noted: Vec<Noted>,
-    /// Where the layout has each of `noted`, if it shows it.
-    noted_at: Vec<Option<(usize, usize)>>,
+    commented: Vec<Commented>,
+    /// Where the layout has each of `commented`, if it shows it.
+    commented_at: Vec<Option<(usize, usize)>>,
     matches: Vec<(usize, usize)>,
     cur: Option<usize>,
     held: Option<usize>,
@@ -195,8 +195,8 @@ impl Engine {
             sel_up: false,
             kept: None,
             aim: None,
-            noted: vec![],
-            noted_at: vec![],
+            commented: vec![],
+            commented_at: vec![],
             matches: vec![],
             cur: None,
             held: None,
@@ -298,7 +298,7 @@ impl Engine {
             st.matches.clear();
             st.cur = None;
         }
-        find_noted(st);
+        find_commented(st);
     }
 
     /// Waits up to `timeout` for the remote images, then lays out again if any arrived.
@@ -757,7 +757,7 @@ impl Engine {
                 old
             }
             Select::Match => st.cur.and_then(|c| st.matches.get(c).copied()),
-            Select::Noted(i) => st.noted_at.get(i).copied().flatten(),
+            Select::Commented(i) => st.commented_at.get(i).copied().flatten(),
             Select::Clear => None,
         };
         if !matches!(sel, Select::ExtendDown | Select::ExtendUp) {
@@ -776,7 +776,7 @@ impl Engine {
                 let at = if st.sel_up { a } else { b - 1 };
                 self.show_across(st, at, at + 1)
             }
-            (Select::Noted(_), Some((a, b))) => self.show_across(st, a, b),
+            (Select::Commented(_), Some((a, b))) => self.show_across(st, a, b),
             _ => None,
         };
         let changed = match (old, st.sel) {
@@ -822,45 +822,45 @@ impl Engine {
         Some((first.min(last), last.max(first)))
     }
 
-    pub fn selected(&self) -> Option<Noted> {
+    pub fn selected(&self) -> Option<Commented> {
         let lines = self.selection_lines()?;
         let st = self.st.borrow();
         let (a, b) = st.sel.and_then(|(a, b)| trimmed(&st.page.text, a, b))?;
         let from = rows_span(&st.page, lines).map_or(0, |r| r.0);
-        Some(Noted { lines, text: st.page.text[a..b].iter().collect(), at: a.saturating_sub(from), gone: false })
+        Some(Commented { lines, text: st.page.text[a..b].iter().collect(), at: a.saturating_sub(from), gone: false })
     }
 
-    /// Replaces the marked notes. Returns the boxes to draw again.
-    pub fn set_noted(&self, noted: Vec<Noted>) -> Vec<Rect> {
+    /// Replaces the marked comments. Returns the boxes to draw again.
+    pub fn set_commented(&self, commented: Vec<Commented>) -> Vec<Rect> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
-        let mut bars = std::mem::take(&mut st.ov.note_bars);
-        st.noted = noted;
-        find_noted(st);
-        bars.extend(&st.ov.note_bars);
+        let mut bars = std::mem::take(&mut st.ov.comment_bars);
+        st.commented = commented;
+        find_commented(st);
+        bars.extend(&st.ov.comment_bars);
         bars.into_iter().map(|(top, bottom)| self.css((0.0, top, st.page.w, bottom - top))).collect()
     }
 
-    /// The top and height of each noted text in CSS pixels. `None` for one the page doesn't show.
-    pub fn noted_extents(&self) -> Vec<Option<(f64, f64)>> {
+    /// The top and height of each commented text in CSS pixels. `None` for one the page doesn't show.
+    pub fn commented_extents(&self) -> Vec<Option<(f64, f64)>> {
         let st = self.st.borrow();
-        st.noted_at.iter().map(|r| r.and_then(|(a, b)| extent(&st, a, b)).map(|(top, bottom)| (f64::from(top) / self.scale(), f64::from(bottom - top) / self.scale()))).collect()
+        st.commented_at.iter().map(|r| r.and_then(|(a, b)| extent(&st, a, b)).map(|(top, bottom)| (f64::from(top) / self.scale(), f64::from(bottom - top) / self.scale()))).collect()
     }
 
-    /// Whether the page has the words of noted text `i`, and not only its rows.
-    pub fn noted_words(&self, i: usize) -> bool {
+    /// Whether the page has the words of commented text `i`, and not only its rows.
+    pub fn commented_words(&self, i: usize) -> bool {
         let st = self.st.borrow();
-        st.noted_at.get(i).copied().flatten().is_some_and(|(a, b)| st.page.text[a..b].iter().copied().eq(st.noted[i].text.chars()))
+        st.commented_at.get(i).copied().flatten().is_some_and(|(a, b)| st.page.text[a..b].iter().copied().eq(st.commented[i].text.chars()))
     }
 
-    pub fn noted_under(&self, x: f64, y: f64) -> Option<usize> {
+    pub fn commented_under(&self, x: f64, y: f64) -> Option<usize> {
         let mut st = self.st.borrow_mut();
         let st = &mut *st;
         let (x, y) = (self.px(x), self.px(y));
         let near = |st: &State, r: &Option<(usize, usize)>| r.and_then(|(a, b)| extent(st, a, b)).is_some_and(|(top, bottom)| y >= top && y <= bottom);
-        let over: Vec<usize> = (0..st.noted_at.len()).rev().filter(|&i| near(st, &st.noted_at[i])).collect();
+        let over: Vec<usize> = (0..st.commented_at.len()).rev().filter(|&i| near(st, &st.commented_at[i])).collect();
         over.into_iter().find(|&i| {
-            let Some((a, b)) = st.noted_at[i] else { return false };
+            let Some((a, b)) = st.commented_at[i] else { return false };
             match_rects(st, a, b, true).into_iter().any(|r| {
                 let left = r.0 + dx(st, r.4);
                 x >= left && x <= left + r.2 && y >= r.1 && y <= r.1 + r.3 && in_clip(st, r.4, x, y)
@@ -1046,8 +1046,8 @@ impl Engine {
 fn overlay(st: &mut State, top: f32, bottom: f32, items: &[u32]) {
     st.ov.marks.clear();
     st.ov.sel.clear();
-    st.ov.noted.clear();
-    if st.matches.is_empty() && st.sel.is_none() && st.noted_at.is_empty() {
+    st.ov.commented.clear();
+    if st.matches.is_empty() && st.sel.is_none() && st.commented_at.is_empty() {
         return;
     }
     let texts = items.iter().map(|&i| &st.page.items[i as usize]).filter_map(|it| match it.k {
@@ -1078,14 +1078,14 @@ fn overlay(st: &mut State, top: f32, bottom: f32, items: &[u32]) {
             }
         }
     }
-    let mut noted: Vec<(usize, usize)> = st.noted_at.iter().flatten().filter(|r| r.0 < hi && r.1 > lo).copied().collect();
-    noted.sort_unstable();
+    let mut commented: Vec<(usize, usize)> = st.commented_at.iter().flatten().filter(|r| r.0 < hi && r.1 > lo).copied().collect();
+    commented.sort_unstable();
     let mut to = lo;
-    for (a, b) in noted {
+    for (a, b) in commented {
         if b > to {
             let rects = match_rects(st, a.max(to), b.min(hi), true);
             let rects: Vec<_> = rects.into_iter().map(|r| (r.0 + dx(st, r.4), r.1, r.2, r.3, r.4)).collect();
-            st.ov.noted.extend(rects);
+            st.ov.commented.extend(rects);
             to = b;
         }
     }
@@ -1104,10 +1104,10 @@ fn rows_span(page: &Page, lines: (u32, u32)) -> Option<(usize, usize)> {
     spans.reduce(join).or_else(|| blocks().reduce(join))
 }
 
-/// Finds each noted text on the page just laid out. Words that changed leave the mark on their whole rows.
-fn find_noted(st: &mut State) {
+/// Finds each commented text on the page just laid out. Words that changed leave the mark on their whole rows.
+fn find_commented(st: &mut State) {
     let page = &st.page;
-    let find = |n: &Noted| {
+    let find = |n: &Commented| {
         let (from, to) = rows_span(page, n.lines).filter(|_| !n.gone)?;
         let (from, to) = trimmed(&page.text, from, to)?;
         let words: Vec<char> = n.text.chars().collect();
@@ -1115,10 +1115,10 @@ fn find_noted(st: &mut State) {
         let at = starts.min_by_key(|i| i.abs_diff(n.at));
         Some(at.map_or((from, to), |i| (from + i, from + i + words.len())))
     };
-    st.noted_at = st.noted.iter().map(find).collect();
-    let mut bars: Vec<(f32, f32)> = st.noted_at.iter().flatten().filter_map(|&(a, b)| extent(st, a, b)).collect();
+    st.commented_at = st.commented.iter().map(find).collect();
+    let mut bars: Vec<(f32, f32)> = st.commented_at.iter().flatten().filter_map(|&(a, b)| extent(st, a, b)).collect();
     bars.sort_by(|a, b| a.0.total_cmp(&b.0));
-    st.ov.note_bars = bars.into_iter().fold(vec![], |mut out: Vec<(f32, f32)>, b| {
+    st.ov.comment_bars = bars.into_iter().fold(vec![], |mut out: Vec<(f32, f32)>, b| {
         match out.last_mut().filter(|l| b.0 <= l.1) {
             Some(l) => l.1 = l.1.max(b.1),
             None => out.push(b),

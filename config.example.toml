@@ -87,11 +87,11 @@ show_by_default = true
 # a character key, Backspace, Ctrl-t, Ctrl-g, Ctrl-u, or Ctrl-w. A list key such as Down given to
 # them scrolls the preview while it shows.
 # Enter, Esc, the digits, the mouse, and the rest of the file list keep their own keys, and so do the
-# find prompt (Ctrl-u clears it, Ctrl-w deletes a word), the link labels, the notes (J, K, x, X, and u), and the
+# find prompt (Ctrl-u clears it, Ctrl-w deletes a word), the link labels, the comments (J, K, x, X, and u), and the
 # theme list (the line_down and line_up keys step, Space previews, Enter saves, Esc cancels).
 # Commands: line_down, line_up, half_down, half_up, screen_down, screen_up, top, bottom,
 # scroll_left, scroll_right, back, forward, find, next_match, prev_match, toggle_toc, next_section,
-# prev_section, toc_down, toc_up, file_picker, edit, copy_source, add_note, select_text, select_row, notes,
+# prev_section, toc_down, toc_up, file_picker, edit, copy_source, add_comment, select_text, select_row, comments,
 # link_labels, toggle_wrap, toggle_gutter, theme_picker, reload, help, quit, preview_line_down, preview_line_up, preview_screen_down,
 # preview_screen_up.
 # [keys]
