@@ -334,7 +334,7 @@ export const register: Register = on => {
       $.tool.register({
         name: 'open',
         description:
-          'Show a Markdown file in the mddog pane beside the chat, rendered as a browser shows it (styled like GitHub by default). Use it when the user asks to see, preview, or view a Markdown file. The pane re-renders whenever the file changes, so edit the file to update what they see. Pass `line` to scroll the pane to a passage, also in a file it already shows.',
+          'Show a Markdown file in the mddog pane beside the chat, rendered as a browser shows it (styled like GitHub by default). Use it when the user asks to see, preview, or view a Markdown file. The pane re-renders whenever the file changes, so edit the file to update what they see. When the user asks where that file covers something, or to see a part of it, call this again with `line`: quoting the part in the chat does not scroll the pane.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -387,7 +387,9 @@ export const register: Register = on => {
     const error = line === undefined ? undefined : await point($, own, line)
     if (error) return { result: `mddog error: can't scroll to line ${line} of ${path}: ${error}` }
     const place = line === undefined ? '' : `, scrolled to line ${line}`
-    return { result: `Showing ${path} in the mddog pane beside the chat${place}. It re-renders whenever the file changes on disk.` }
+    return {
+      result: `Showing ${path} in the mddog pane beside the chat${place}. It re-renders whenever the file changes on disk. When the user asks about a part of the file, call this tool again with that part's \`line\`, so the pane shows it.`,
+    }
   })
 
   on('session.end', ($, e, next) => {
