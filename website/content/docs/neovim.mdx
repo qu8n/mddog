@@ -30,21 +30,125 @@ As a workaround, the `:Mddog` command below opens the buffer's file in mddog in 
      return '"' .. s:gsub('\\', '\\\\'):gsub('"', '\\"') .. '"'
    end
 
-   local function open_split(file)
+   local socket = vim.fn.tempname() .. '.sock'
+   local pipe
+   local page
+
+   local mark = vim.api.nvim_create_namespace('mddog')
+   local scrolling = false
+   local marked
+
+   local function unmark()
+     if not marked then
+       return
+     end
+     if vim.api.nvim_buf_is_valid(marked.buf) then
+       vim.api.nvim_buf_clear_namespace(marked.buf, mark, 0, -1)
+     end
+     if vim.api.nvim_win_is_valid(marked.win) then
+       vim.wo[marked.win][0].cursorline = marked.cursorline
+     end
+     marked = nil
+   end
+
+   -- The cursor's own highlight goes off meanwhile, so only the matched line stands out.
+   local function mark_line(line)
+     unmark()
+     marked = { buf = vim.api.nvim_get_current_buf(), win = vim.api.nvim_get_current_win(), cursorline = vim.wo.cursorline }
+     vim.wo[0][0].cursorline = false
+     vim.api.nvim_buf_set_extmark(0, mark, line - 1, 0, { line_hl_group = 'CursorLine' })
+   end
+
+   vim.on_key(function(_, typed)
+     local key = vim.fn.keytrans(typed)
+     if key == '' or key == '<MouseMove>' then
+       return
+     end
+     scrolling = key:find('ScrollWheel') or (vim.fn.mode() ~= 'i' and key:find('^<C%-[BDEFUY]>$'))
+     -- Before the key runs, or a split that it opens would copy the setting.
+     if not scrolling then
+       unmark()
+     end
+   end)
+
+   local function row_of(line)
+     return math.max(0, vim.fn.screenpos(0, line, 1).row - 1)
+   end
+
+   -- Blank lines, code fences and table rules don't show on the page.
+   local function shows(line)
+     local text = vim.fn.getline(line)
+     return text:find('[%w\128-\255]') and not text:find('^%s*[`~][`~][`~]')
+   end
+
+   -- Scrolling pushes the cursor to the window's edge, so keep a line near the middle level instead. Near the
+   -- file's start, use one nearer the top, or the page would never reach its own top.
+   local function level_line()
+     -- `line('w$')` also updates the window. Without it, `screenpos` gives 0 right after a far jump.
+     local first, last = vim.fn.line('w0'), vim.fn.line('w$')
+     local best = vim.fn.line('.')
+     if scrolling then
+       local goal = vim.fn.win_screenpos(0)[1] - 1 + math.min(vim.fn.winheight(0) / 2, first - 1)
+       local off = math.huge
+       for line = first, last do
+         local d = math.abs(row_of(line) - goal)
+         if d < off and shows(line) then
+           best, off = line, d
+         end
+       end
+     end
+     return best, row_of(best)
+   end
+
+   local function send(request, on_no_listener)
+     request.file = vim.api.nvim_buf_get_name(0)
+     request.line, request.row = level_line()
+     if scrolling and pipe then
+       mark_line(request.line)
+     end
+     local text = vim.json.encode(request) .. '\n'
+     if pipe then
+       return pipe:write(text)
+     end
+     local new = assert(vim.uv.new_pipe())
+     new:connect(socket, function(err)
+       if err or pipe then
+         new:close()
+         if pipe then
+           pipe:write(text)
+         elseif on_no_listener then
+           vim.schedule(on_no_listener)
+         end
+         return
+       end
+       pipe = new
+       pipe:read_start(function(_, reply)
+         if not reply then
+           new:close()
+           pipe = nil
+           vim.schedule(unmark)
+         end
+       end)
+       pipe:write(text)
+     end)
+   end
+
+   local function open_split(file, line)
      local env = vim.env
      local mac = vim.fn.has('mac') == 1
-     local mdd = 'mdd ' .. vim.fn.shellescape(file)
+     local args = { 'mdd', '--listen', socket, '+' .. line, file }
+     local mdd = table.concat(vim.tbl_map(vim.fn.shellescape, args), ' ')
      if env.TMUX then
-       run({ 'tmux', 'split-window', '-h', '-d', 'mdd', file })
+       run({ 'tmux', 'split-window', '-h', '-d', unpack(args) })
      elseif env.HERDR_PANE_ID then
        local out = run({ 'herdr', 'pane', 'split', '--current', '--direction', 'right', '--no-focus' })
        run({ 'herdr', 'pane', 'run', vim.json.decode(out).result.pane.pane_id, mdd })
      elseif env.REX_BLOCK then
-       run({ 'rex', 'split', '-b', env.REX_BLOCK, '--split=right', '--focus=false', '--', 'mdd', file })
+       run({ 'rex', 'split', '-b', env.REX_BLOCK, '--split=right', '--focus=false', '--', unpack(args) })
      elseif env.KITTY_WINDOW_ID then
-       run({ 'kitten', '@', 'launch', '--location=vsplit', '--keep-focus', 'mdd', file })
+       run({ 'kitten', '@', 'launch', '--location=vsplit', '--keep-focus', unpack(args) })
      elseif env.WEZTERM_PANE then
-       run({ 'wezterm', 'cli', 'split-pane', '--right', '--', 'mdd', file })
+       run({ 'wezterm', 'cli', 'split-pane', '--right', '--', unpack(args) })
        run({ 'wezterm', 'cli', 'activate-pane', '--pane-id', env.WEZTERM_PANE })
      elseif mac and env.TERM_PROGRAM == 'ghostty' then
        run({ 'osascript', '-e', ([[
@@ -67,17 +171,42 @@ As a workaround, the `:Mddog` command below opens the buffer's file in mddog in 
      end
    end
 
+   -- A new page opens with the line at its top, so level it once mddog listens.
+   local function align(tries)
+     send({ follow = true }, tries > 0 and function()
+       vim.defer_fn(function()
+         align(tries - 1)
+       end, 100)
+     end)
+   end
+
    vim.api.nvim_create_user_command('Mddog', function()
      local file = vim.api.nvim_buf_get_name(0)
      if file == '' then
        return vim.notify('Mddog: save the buffer to a file first', vim.log.levels.WARN)
      end
      vim.cmd('silent! update')
-     local ok, err = pcall(open_split, file)
-     if not ok then
-       vim.notify('Mddog: ' .. err, vim.log.levels.ERROR)
-     end
+     page = vim.api.nvim_get_current_buf()
+     local line = vim.fn.line('.')
+     send({}, function()
+       local ok, err = pcall(open_split, file, line)
+       if not ok then
+         return vim.notify('Mddog: ' .. err, vim.log.levels.ERROR)
+       end
+       align(50)
+     end)
+     send({ follow = true })
    end, {})
+
+   vim.api.nvim_create_autocmd({ 'CursorMoved', 'CursorMovedI', 'WinScrolled' }, {
+     callback = function(args)
+       -- The wheel can scroll a window that the cursor isn't in.
+       local here = args.event ~= 'WinScrolled' or vim.v.event[tostring(vim.api.nvim_get_current_win())]
+       if vim.api.nvim_get_current_buf() == page and here then
+         send({ follow = true })
+       end
+     end,
+   })
 
    vim.keymap.set('n', '<leader>mp', '<cmd>Mddog<cr>', { desc = 'Preview in mddog' })
    ```
@@ -87,9 +216,12 @@ As a workaround, the `:Mddog` command below opens the buffer's file in mddog in 
 
 ### Usage
 
-- In a Markdown buffer, run `:Mddog` or press `<leader>mp`. The page opens in a split to the right, and the cursor stays in Neovim
+- In a Markdown buffer, run `:Mddog` or press `<leader>mp`. The page opens in a split to the right at the cursor's line, and the cursor stays in Neovim
+- When you move the cursor, its line in the page stays level with its line in Neovim. When you scroll, a line near the middle of the window stays level instead. Neovim highlights that line in place of the cursor's until you press another key
+- Rendered text is taller than the source, so lines further from that one drift apart. Near the start and end of the file, the page can't always scroll far enough to line up
+- To show another Markdown buffer in the same split, run `:Mddog` in it. Until then, moving in it doesn't scroll the page
 - Each time you save, the page [reloads](/docs/reload-and-edit) to show your changes
-- Press `q` in the page to close it
+- Press `q` in the page to close it. Quitting Neovim leaves it open
 
 To see changes without saving by hand, add this to the same file. It saves Markdown buffers when you leave insert mode or change text in normal mode:
 
@@ -103,5 +235,5 @@ vim.api.nvim_create_autocmd({ 'InsertLeave', 'TextChanged' }, {
 ### Limitations
 
 - Konsole, and Ghostty on Linux, can't open a split from a command. Run Neovim inside tmux there, or add a branch for your own setup to `open_split`
-- The page doesn't scroll with the cursor in Neovim. Scroll it on its own, or use the [table of contents](/docs/table-of-contents) to jump to a section
-- Each `:Mddog` opens a new split, even if one is open already
+- mddog reads the saved file, so the page can be off by the lines you added or removed since the last save
+- Neovim doesn't follow the page when you scroll it in mddog. The page lines up again the next time you move or scroll in Neovim
