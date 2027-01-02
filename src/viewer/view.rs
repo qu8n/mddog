@@ -961,16 +961,16 @@ impl Viewer {
                     }
                     Key::WheelUp(x, y) | Key::WheelDown(x, y) => {
                         let (col, row) = self.spot(x, y).cell;
-                        if self.region((col, row)) == Region::Sidebar && self.app.note_list.is_some() && !self.app.covered() && !self.app.expanded {
+                        if self.region((col, row)) == Region::Sidebar && self.app.note_list.is_some() && !self.app.help && !self.app.expanded {
                             let actions = self.app.note_step(matches!(k, Key::WheelDown(..)));
                             return self.act_all(actions);
                         }
-                        if self.region((col, row)) == Region::Sidebar && self.app.themes.is_some() && !self.app.covered() && !self.app.expanded {
+                        if self.region((col, row)) == Region::Sidebar && self.app.themes.is_some() && !self.app.help && !self.app.expanded {
                             let actions = self.app.theme_wheel(matches!(k, Key::WheelDown(..)));
                             return self.act_all(actions);
                         }
                         if self.region((col, row)) == Region::Sidebar
-                            && !self.app.covered()
+                            && !self.app.help
                             && !self.app.expanded
                             && let Some(actions) = self.app.toc_wheel(matches!(k, Key::WheelDown(..)))
                         {
@@ -1145,6 +1145,13 @@ impl Viewer {
                 self.show_note();
                 true
             }
+            Action::OpenNotes if app::notes_width(self.size.cols) == 0 => {
+                self.app.note_list = None;
+                // The theme list may have just closed.
+                self.refit();
+                self.notify(&format!("Too narrow for notes. Needs {} columns", app::NOTES_MIN_COLS));
+                true
+            }
             Action::OpenNotes => {
                 self.open_notes();
                 true
@@ -1317,7 +1324,7 @@ impl Viewer {
         let rows = self.viewport_rows() as u16;
         let grid = self.grid();
         match click {
-            Click::Move if self.app.themes.is_some() && !self.app.covered() && !self.app.expanded && self.region(spot.cell) == Region::Sidebar => {
+            Click::Move if self.app.themes.is_some() && !self.app.help && !self.app.expanded && self.region(spot.cell) == Region::Sidebar => {
                 self.hover(spot);
                 let actions = self.app.theme_hover(u32::from(row) - 1);
                 self.act_all(actions)
@@ -1361,7 +1368,7 @@ impl Viewer {
                     let actions = self.app.press(bind);
                     return self.act_all(actions);
                 }
-                if self.app.note_list.is_some() && (region == Region::Sidebar || self.app.covered()) {
+                if self.app.note_list.is_some() && region == Region::Sidebar {
                     let Some(at) = self.chrome().note_at(usize::from(row) - 1) else { return false };
                     let actions = self.app.pick_note(at);
                     return self.act_all(actions);
@@ -1591,37 +1598,28 @@ impl Viewer {
     }
 
     fn open_notes(&mut self) {
+        self.app.picking = Picking::Off;
         self.notes_from = self.anchor();
-        if self.fits() {
-            self.select(Select::Clear);
-        } else {
-            self.fit_page(self.notes_from);
-        }
+        self.fit_page(self.notes_from);
         self.show_note();
     }
 
     fn close_notes(&mut self) {
         self.app.note_list = None;
+        self.select(Select::Clear);
         let from = self.notes_from.take();
-        if self.fits() {
-            self.settle_at(from, 0);
-        } else {
-            self.fit_page(from);
-        }
+        self.fit_page(from);
     }
 
-    /// The listed note's place among the notes on this page, while the page shows beside the list.
+    /// The listed note's place among the notes on this page.
     fn listed_here(&self) -> Option<usize> {
-        let at = self.app.note_list.filter(|_| !self.app.covered())?;
+        let at = self.app.note_list?;
         self.app.notes.on(&self.note_file()).position(|(i, _)| i == at)
     }
 
     fn show_note(&mut self) {
         let Some(at) = self.app.note_list else { return };
         self.app.note_top = self.chrome().notes_top();
-        if self.app.covered() {
-            return;
-        }
         self.select(self.listed_here().map_or(Select::Clear, Select::Noted));
         if let Some(&app::Placed { top, bottom, .. }) = self.app.noted.iter().find(|n| n.note == at) {
             let actions = self.app.reveal(top, bottom);
@@ -1716,7 +1714,7 @@ impl Viewer {
             return false;
         }
         self.hover_at = Some((spot, self.shown_px()));
-        let page = !(self.app.covered() || self.app.expanded) && self.region(spot.cell) == Region::Page;
+        let page = !(self.app.help || self.app.expanded) && self.region(spot.cell) == Region::Page;
         if !page && !self.hover_page {
             self.set_pointer(DEFAULT_POINTER);
             return false;
@@ -1864,7 +1862,7 @@ impl Viewer {
 
     fn mark_selected(&mut self) {
         let on = self.engine.has_selection();
-        if std::mem::replace(&mut self.app.selected, on) != on && !self.app.covered() {
+        if std::mem::replace(&mut self.app.selected, on) != on && !self.app.help {
             self.draw_chrome();
         }
     }
@@ -2221,7 +2219,6 @@ impl Viewer {
         let before = (self.size, self.img_col);
         self.take_size();
         let toc = self.app.panel_cols(self.size.cols);
-        self.app.notes_cover = app::notes_width(self.size.cols) == 0;
         self.img_col = toc;
         self.img_cols = self.size.cols.saturating_sub(toc).max(1);
         // Some terminals draw the old text over the new tiles, or keep it at rows the status row left.
@@ -2328,7 +2325,7 @@ impl Viewer {
     fn show(&mut self) {
         // Rex gives a block opened from its CLI a stand-in size until a window shows it, then stretches the images
         // placed by then over the same cells. The page waits for the real size, and the loading skeleton stays.
-        if self.probe.rex() && self.size.unknown(true) && !self.listing && !self.app.covered() {
+        if self.probe.rex() && self.size.unknown(true) && !self.listing && !self.app.help {
             return;
         }
         let t0 = Instant::now();
@@ -2357,19 +2354,15 @@ impl Viewer {
             frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
             self.linked.clear();
         }
-        let todo = if self.app.covered() { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
+        let todo = if self.app.help { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
         self.cache.free_stale(&mut frees);
-        if self.app.covered() {
+        if self.app.help {
             drop(loader);
             let mut out = frees;
             self.cache.free_all(&mut out);
             self.draw_links(&mut out, false);
-            if self.app.note_list.is_some() {
-                out.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
-            } else {
-                self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows, &self.app.keys));
-                chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette, &self.app.keys);
-            }
+            self.app.fit_help(chrome::help_max(self.size.cols, self.size.rows, &self.app.keys));
+            chrome::help(&mut out, self.size.cols, self.size.rows, self.app.help_top, &self.theme.palette, &self.app.keys);
             self.needs_clear = true;
             self.chrome_into(&mut out);
             if self.probe.sync {
@@ -2507,7 +2500,7 @@ impl Viewer {
 
     /// Writes the link cells that frames left out while the page moved, once it rests.
     fn relink(&mut self) {
-        if self.app.covered() || self.listing || self.loader.is_some() {
+        if self.app.help || self.listing || self.loader.is_some() {
             return;
         }
         let mut out = String::new();
@@ -2606,7 +2599,7 @@ impl Viewer {
 
     fn tick(&mut self) {
         if let Some((g, last)) = self.glide {
-            if self.app.covered() || self.listing {
+            if self.app.help || self.listing {
                 self.glide = None;
             } else {
                 let (px, done) = g.at(Instant::now());
@@ -2654,6 +2647,11 @@ impl Viewer {
             self.act(Action::CloseThemes);
             self.notify(&format!("Too narrow for the theme list. It needs {} columns", app::TOC_MIN_COLS));
         }
+        if self.app.note_list.is_some() && app::notes_width(self.size.cols) == 0 {
+            self.close_notes();
+            self.show();
+            self.notify(&format!("Too narrow for notes. Needs {} columns", app::NOTES_MIN_COLS));
+        }
         let (poll, late) = image_wait(self.late, self.engine.pending_images(), Instant::now());
         if poll {
             // Each engine relayout gets a measure here before the next tile goes out, so tiles and offsets agree.
@@ -2673,7 +2671,7 @@ impl Viewer {
     }
 
     fn prefetch_target(&self) -> Option<usize> {
-        if self.app.covered() || self.listing || self.glide.is_some() {
+        if self.app.help || self.listing || self.glide.is_some() {
             return None;
         }
         let v = self.view();

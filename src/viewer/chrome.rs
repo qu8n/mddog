@@ -22,10 +22,11 @@ impl Chrome<'_> {
         let (line, lw, _) = self.bottom();
         let p = &self.palette;
         out.push_str(&format!("\x1b[{rows};1H\x1b[0m{}{}{line}{}", bg(p.bar_bg), fg(p.fg_muted), p.reset()));
-        if let Some(at) = self.app.note_list {
-            self.notes(at, out);
-        } else if self.img_col > 0 && !self.app.covered() {
-            self.sidebar(out);
+        if self.img_col > 0 && !self.app.help {
+            match self.app.note_list {
+                Some(at) => self.notes(at, out),
+                None => self.sidebar(out),
+            }
         }
         if self.app.prompt.is_some() {
             let col = lw;
@@ -174,7 +175,7 @@ impl Chrome<'_> {
     }
 
     fn notes(&self, at: usize, out: &mut String) {
-        let (width, edge) = self.notes_area();
+        let width = self.notes_width();
         let p = &self.palette;
         let reset = p.reset();
         let title = match self.app.notes.list.len() {
@@ -192,17 +193,17 @@ impl Chrome<'_> {
             let spans = line.map_or(&[][..], |l| &l.spans);
             let text: String = spans.iter().map(|(ink, t)| format!("{}{t}", fg(*ink))).collect();
             let pad = width.saturating_sub(2 + spans.iter().map(|s| term::width(&s.1)).sum::<usize>());
-            out.push_str(&format!("\x1b[{};1H{reset}{ground}{mark}{bold}{text}{}{reset}{}{edge}{reset}", r + 1, " ".repeat(pad), fg(p.border)));
+            out.push_str(&format!("\x1b[{};1H{reset}{ground}{mark}{bold}{text}{}{reset}{}│{reset}", r + 1, " ".repeat(pad), fg(p.border)));
         }
     }
 
-    fn notes_area(&self) -> (usize, &'static str) {
-        if self.app.covered() { (usize::from(self.cols), "") } else { (usize::from(self.img_col).saturating_sub(1), "│") }
+    fn notes_width(&self) -> usize {
+        usize::from(self.img_col).saturating_sub(1)
     }
 
     fn note_lines(&self, at: usize) -> Vec<NoteLine> {
         let p = &self.palette;
-        let width = self.notes_area().0.saturating_sub(3).max(1);
+        let width = self.notes_width().saturating_sub(3).max(1);
         let mut lines = vec![];
         for (i, n) in self.app.notes.list.iter().enumerate() {
             let mut add = |spans| lines.push(NoteLine { note: Some(i), spans });
@@ -211,7 +212,7 @@ impl Chrome<'_> {
             let place = if term::width(&place) > width { format!("…{}", tail(&place, width - 1).0) } else { place };
             add(vec![(p.fg_muted, place)]);
             // The quote shows only when the page can't show the words.
-            if self.app.covered() || !self.app.noted.iter().any(|m| m.note == i && m.words) {
+            if !self.app.noted.iter().any(|m| m.note == i && m.words) {
                 let quote = term::printable(&n.quote.split_whitespace().collect::<Vec<_>>().join(" "));
                 add(vec![(p.border, "│ ".into()), (p.fg_muted, clip(&quote, width.saturating_sub(2)))]);
             }
@@ -650,15 +651,12 @@ mod tests {
 
     #[test]
     fn the_notes_panel_quotes_only_what_the_page_does_not_show() {
-        let mut app = with_notes(&["one two three four five six seven eight nine", "elsewhere"], 1);
+        let app = with_notes(&["one two three four five six seven eight nine", "elsewhere"], 1);
         let c = notes_chrome(&app, 60, 24);
         let pad = |s: &str| format!("{s:<23}│");
         let want = ["", "  Notes (2)", "", "  …/way/down/plan.md:1", "  one two three four", "  five six seven eigh…", "", "▌ …/way/down/plan.md:2", "▌ │ Use Redis", "▌ elsewhere", "", "", ""];
         assert_eq!(note_rows(&c), want.map(pad));
         assert_eq!([0, 2, 3, 5, 6, 9, 10].map(|r| c.note_at(r)), [None, None, Some(0), Some(0), None, Some(1), None]);
-        app.notes_cover = true;
-        let rows = note_rows(&notes_chrome(&app, 40, 0));
-        assert_eq!(rows[3..8], ["  a/long/way/down/plan.md:1", "  │ Use Redis", "  one two three four five six seven", "  eight nine", ""]);
     }
 
     #[test]

@@ -180,16 +180,14 @@ fn the_next_match_takes_the_selection() {
 #[test]
 fn the_list_moves_the_page_and_closing_it_goes_back() {
     let plan: String = (1..=90).map(|i| format!("Line {i} of the plan, with enough words in it to wrap once the list takes some of the width from the page.\n\n")).collect();
-    for cols in [100, 45] {
-        let mut s = Session::with(&format!("back-{cols}"), &plan, cols);
-        s.keys("V").keys("aFirst\r").keys("\x1b").keys("G").keys("V").keys("aLast\r").keys("\x1b");
-        s.keys("gg").keys("jjjjjjjjjj").keys("jjjjjjjjjj").keys("V").keys("aBefore\r").keys("\x1b");
-        s.keys("A").keys("G").keys("gg").keys("\x1b").keys("V").keys("aClosed\r").keys("\x1b");
-        s.keys("A").keys("G").keys("\r").keys("\x7f").keys("\x1b").keys("V").keys("aBack\r");
-        let out = s.quit();
-        let places: Vec<&str> = out.lines().filter(|l| l.starts_with("## ")).collect();
-        assert!(places.len() == 5 && places[1] == places[2] && places[2] == places[3] && places[0] != places[1] && places[3] != places[4], "{cols} columns: {places:?}");
-    }
+    let mut s = Session::with("back", &plan, 100);
+    s.keys("V").keys("aFirst\r").keys("\x1b").keys("G").keys("V").keys("aLast\r").keys("\x1b");
+    s.keys("gg").keys("jjjjjjjjjj").keys("jjjjjjjjjj").keys("V").keys("aBefore\r").keys("\x1b");
+    s.keys("A").keys("G").keys("gg").keys("\x1b").keys("V").keys("aClosed\r").keys("\x1b");
+    s.keys("A").keys("G").keys("\r").keys("\x7f").keys("\x1b").keys("V").keys("aBack\r");
+    let out = s.quit();
+    let places: Vec<&str> = out.lines().filter(|l| l.starts_with("## ")).collect();
+    assert!(places.len() == 5 && places[1] == places[2] && places[2] == places[3] && places[0] != places[1] && places[3] != places[4], "{places:?}");
 }
 
 #[test]
@@ -201,27 +199,19 @@ fn a_click_picks_a_note_and_a_note_can_go_beside_it() {
 }
 
 #[test]
-fn a_list_over_the_page_takes_clicks_too() {
-    let mut s = Session::with("cover", PLAN, 45);
-    s.keys("V").keys("aOne\r").keys("j").keys("aTwo\r");
-    s.keys("A").keys("\x1b[<0;5;4M\x1b[<0;5;4m").keys("x").keys("\x1b");
-    assert_eq!(s.quit(), "## plan.md:3-4\n> We store sessions in Redis.\n\nTwo\n");
-}
-
-/// A double click on the page tells which part of it shows.
-#[test]
-fn a_wider_window_shows_the_listed_note_beside_the_list() {
+fn a_narrow_window_has_no_list_and_closes_an_open_one() {
     let plan: String = (1..=90).map(|i| format!("Line{i}\n\n")).collect();
-    let mut s = Session::with("widen", &plan, 45);
+    let mut s = Session::with("narrow", &plan, 100);
     s.keys("G").keys("V").keys("aLast\r").keys("\x1b").keys("gg").keys("A");
-    resize(&s.v.tty, libc::winsize { ws_row: 40, ws_col: 100, ws_xpixel: 900, ws_ypixel: 760 });
-    until("no resize", || std::fs::read_to_string(s.dir.join("trace.log")).unwrap().contains("mark resize"));
+    resize(&s.v.tty, libc::winsize { ws_row: 40, ws_col: 45, ws_xpixel: 405, ws_ypixel: 760 });
+    let told = |s: &Session| String::from_utf8_lossy(&s.v.out.lock().unwrap()).matches("Needs 50 columns").count();
+    until("the list stayed open", || told(&s) > 0);
     s.v.tty.settle();
-    let click = "\x1b[<0;46;12M\x1b[<0;46;12m";
-    s.keys(&click.repeat(2)).keys("aHere\r");
+    let before = told(&s);
+    s.keys("V").keys("A").keys("j").keys("aSecond\r");
+    assert!(told(&s) > before);
     let out = s.quit();
-    let line: u32 = out.split("plan.md:").nth(1).and_then(|l| l.lines().next()).and_then(|l| l.parse().ok()).unwrap();
-    assert!(out.matches("##").count() == 2 && line > 100, "{out}");
+    assert!(out.starts_with("## plan.md:3\n> Line2\n\nSecond\n"), "{out}");
 }
 
 #[test]

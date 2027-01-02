@@ -6,7 +6,7 @@ use crate::config;
 
 impl Viewer {
     pub(super) fn check(&mut self) {
-        let covered = self.app.covered() || self.listing;
+        let covered = self.app.help || self.listing;
         assert!(!covered || self.cache.resident() == 0, "tiles went out under a screen that covers the page");
         self.cache.check_sums();
         assert!(self.path.is_empty(), "a glide that never ran left its tiles behind");

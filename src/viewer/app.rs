@@ -15,7 +15,7 @@ pub const TOC_CONTENT: u16 = 30;
 pub const TOC_MIN_COLS: u16 = 40;
 /// Rows above the first contents entry: a gap, the title, and the rule.
 pub const TOC_HEADER: u32 = 3;
-const NOTES_MIN_COLS: u16 = 50;
+pub const NOTES_MIN_COLS: u16 = 50;
 /// Columns at the sidebar's right edge that hold the contents scroll bar when the list overflows.
 pub const TOC_BAR: u16 = 3;
 
@@ -245,8 +245,6 @@ pub struct App {
     /// The note selected in the notes list, while it is open.
     pub note_list: Option<usize>,
     pub note_top: usize,
-    /// The terminal is too narrow to show the page beside the notes list.
-    pub notes_cover: bool,
     pub noted: Vec<Placed>,
     pub selected: bool,
     pub picking: Picking,
@@ -343,10 +341,6 @@ impl App {
         Some(vec![Action::Collapse])
     }
 
-    pub fn covered(&self) -> bool {
-        self.help || self.notes_cover && self.note_list.is_some()
-    }
-
     /// Moves the notes on `file` to where their lines went in `src`, and keeps the list on the same note.
     pub fn follow_notes(&mut self, file: &str, src: &str) {
         let to = self.notes.follow(file, src);
@@ -400,7 +394,7 @@ impl App {
 
     /// The hovered link's URL, while the status row shows it.
     pub fn shown_link_url(&self) -> Option<&str> {
-        self.link_url.as_deref().filter(|_| self.prompt.is_none() && self.notice.is_none() && !self.covered() && !self.expanded)
+        self.link_url.as_deref().filter(|_| self.prompt.is_none() && self.notice.is_none() && !self.help && !self.expanded)
     }
 
     pub fn clear_notice(&mut self) -> bool {
@@ -950,9 +944,9 @@ impl App {
             (Key::Ctrl('c'), _) | (_, Look::Cmd(Cmd::Quit)) => vec![Action::Quit],
             (Key::Ctrl('z'), _) => vec![Action::Suspend],
             (Key::Esc, _) | (_, Look::Cmd(Cmd::Notes)) => vec![Action::CloseNotes],
-            (Key::WheelDown(..), _) if !self.covered() => self.down(WHEEL),
-            (Key::WheelUp(..), _) if !self.covered() => self.up(WHEEL),
-            (Key::WheelLeft(..) | Key::WheelRight(..), _) if !self.covered() => self.side(key),
+            (Key::WheelDown(..), _) => self.down(WHEEL),
+            (Key::WheelUp(..), _) => self.up(WHEEL),
+            (Key::WheelLeft(..) | Key::WheelRight(..), _) => self.side(key),
             _ if self.notes.list.is_empty() => vec![],
             (Key::Enter, _) => vec![Action::GoToNote(at)],
             (_, Look::Cmd(Cmd::CopySource)) => vec![Action::CopyNotes],
@@ -961,8 +955,8 @@ impl App {
                 self.prompt = self.notes.edit(at);
                 vec![Action::Status]
             }
-            (Key::WheelDown(..), _) | (_, Look::Cmd(Cmd::LineDown)) => self.note_step(true),
-            (Key::WheelUp(..), _) | (_, Look::Cmd(Cmd::LineUp)) => self.note_step(false),
+            (_, Look::Cmd(Cmd::LineDown)) => self.note_step(true),
+            (_, Look::Cmd(Cmd::LineUp)) => self.note_step(false),
             (_, Look::Cmd(Cmd::Top)) => self.pick_note(0),
             (_, Look::Cmd(Cmd::Bottom)) => self.pick_note(last),
             _ => vec![],
@@ -1062,7 +1056,6 @@ impl App {
             Cmd::Notes if !self.has_notes() => vec![Action::Notice(format!("No notes yet{}", self.how_to_note()))],
             Cmd::Notes => {
                 self.clear_notice();
-                self.picking = Picking::Off;
                 (self.note_list, self.note_top) = (Some(self.note_in_view()), 0);
                 vec![Action::OpenNotes]
             }
@@ -1312,7 +1305,7 @@ impl App {
 
     /// The width at `cols` columns of the panel beside the page, 0 without one: the notes, the themes, or the contents.
     pub fn panel_cols(&self, cols: u16) -> u16 {
-        if self.note_list.is_some() && notes_width(cols) > 0 {
+        if self.note_list.is_some() {
             return notes_width(cols);
         }
         if (self.toc_visible && !self.entries.is_empty()) || self.themes.is_some() { toc_width(cols) } else { 0 }
@@ -1745,8 +1738,6 @@ mod tests {
         a.handle(Key::Char('A'));
         assert_eq!((a.handle(Key::WheelDown(60, 9)), a.scroll, a.note_list), (vec![Action::Scroll], WHEEL, Some(1)));
         assert_eq!(a.handle(Key::WheelRight(60, 9)), vec![Action::ScrollCode(60, 9, CODE_WHEEL)]);
-        a.notes_cover = true;
-        assert_eq!((a.handle(Key::WheelUp(60, 9)), a.scroll, a.note_list), (vec![Action::ShowNote], WHEEL, Some(0)));
     }
 
     #[test]
@@ -1755,7 +1746,7 @@ mod tests {
         a.set_headings(&[h(1, "h", 0)]);
         a.toc_visible = true;
         a.handle(Key::Char('A'));
-        assert_eq!([200, 69, 50, 49].map(|c| a.panel_cols(c)), [46, 27, 24, toc_width(49)]);
+        assert_eq!([200, 69, 50, 49].map(|c| a.panel_cols(c)), [46, 27, 24, 0]);
         a.note_list = None;
         a.open_themes(vec!["One".into()], 0);
         assert_eq!(a.handle(Key::Char('A')), vec![Action::DropThemes, Action::OpenNotes]);
