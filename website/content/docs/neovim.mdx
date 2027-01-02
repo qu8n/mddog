@@ -143,6 +143,10 @@ As a workaround, the `:Mddog` command below opens the buffer's file in mddog in 
      elseif env.HERDR_PANE_ID then
        local out = run({ 'herdr', 'pane', 'split', '--current', '--direction', 'right', '--no-focus' })
        run({ 'herdr', 'pane', 'run', vim.json.decode(out).result.pane.pane_id, mdd })
+     -- Before Ghostty, whose name the Herdr app also gives as its own.
+     elseif env.HC_TERMINAL_ID then
+       run({ 'herdr-app', 'do', 'terminal.open', vim.json.encode({ place = 'right', argv = args }) })
+       run({ 'herdr-app', 'do', 'pane.focus', '--terminal', env.HC_TERMINAL_ID })
      elseif env.REX_BLOCK then
        run({ 'rex', 'split', '-b', env.REX_BLOCK, '--split=right', '--focus=false', '--', unpack(args) })
      elseif env.KITTY_WINDOW_ID then
@@ -173,7 +177,10 @@ As a workaround, the `:Mddog` command below opens the buffer's file in mddog in 
 
    -- A new page opens with the line at its top, so level it once mddog listens.
    local function align(tries)
-     send({ follow = true }, tries > 0 and function()
+     send({ follow = true }, function()
+       if tries == 0 then
+         return vim.notify("Mddog: the page didn't open. Run mdd in a terminal split to see why", vim.log.levels.ERROR)
+       end
        vim.defer_fn(function()
          align(tries - 1)
        end, 100)
@@ -211,7 +218,13 @@ As a workaround, the `:Mddog` command below opens the buffer's file in mddog in 
    vim.keymap.set('n', '<leader>mp', '<cmd>Mddog<cr>', { desc = 'Preview in mddog' })
    ```
 
-3. In kitty, also add `allow_remote_control yes` to `kitty.conf` and restart kitty, so the command can open a split
+3. In kitty, also add these lines to `kitty.conf` and restart kitty, so the command can open a split:
+
+   ```
+   allow_remote_control yes
+   listen_on unix:/tmp/kitty
+   ```
+
 4. In Ghostty or iTerm2 on macOS, the first `:Mddog` asks for permission to control the app. Click **Allow**
 
 ### Usage
