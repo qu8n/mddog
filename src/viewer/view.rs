@@ -17,6 +17,7 @@ use super::picker::{self, Area, Pick, Picker};
 use super::position;
 use super::preview::{self, Preview};
 use crate::appearance::{self, Shown};
+use crate::remote_control::{ANSWER_LIMIT, Reply, Request, Socket};
 use crate::render::engine::{Engine, Frame, Layout, Pointer, Press, Rect, Select};
 use crate::term::kitty::{self, Shm};
 use crate::term::screen;
@@ -250,6 +251,11 @@ fn read_page(file: &Path, code: bool) -> Result<Vec<u8>, String> {
     if code { link::read_code(file) } else { std::fs::read(file).map_err(|e| format!("Can't open {}: {}", file.display(), crate::error::io(&e))) }
 }
 
+fn has_line(name: &str, bytes: &[u8], line: Option<u32>) -> Result<(), String> {
+    let n = crate::render::doc::count_lines(&String::from_utf8_lossy(bytes));
+    if line.is_some_and(|l| l as usize > n) { Err(format!("{name} has {n} {}", if n == 1 { "line" } else { "lines" })) } else { Ok(()) }
+}
+
 fn code_page(file: &Path, text: &str) -> String {
     let lang: String = file
         .extension()
@@ -287,8 +293,20 @@ struct Visit {
 
 enum Land {
     Heading(String),
-    Line(u32),
+    /// A source line, and how many rows below the view's top it goes.
+    Line(u32, u32),
 }
+
+/// The line an editor last sent. It stays level with the editor's while the page is at `scroll`.
+#[derive(Clone, Copy)]
+struct Tracked {
+    line: u32,
+    row: u32,
+    scroll: u32,
+}
+
+/// How far down its cell a terminal draws a text's baseline. About the same in all of them.
+const CELL_BASELINE: f64 = 0.78;
 
 /// Where a page was, in its content rather than its rows, so a new layout can come back to it.
 struct Place {
@@ -348,6 +366,7 @@ pub struct Viewer {
     base: PathBuf,
     doc_px: u32,
     phase: u32,
+    tracked: Option<Tracked>,
     cache: Cache,
     img_col: u16,
     img_cols: u16,
@@ -398,8 +417,8 @@ pub struct Viewer {
     scheme_due: Option<Instant>,
 }
 
-pub fn run(file: PathBuf, stdin: bool) -> i32 {
-    start(file, stdin, None)
+pub fn run(file: PathBuf, stdin: bool, line: Option<u32>, socket: Option<&Socket>) -> i32 {
+    start(file, stdin, None, line, socket)
 }
 
 /// Whether input typed during the first render asks to quit, in either key encoding.
@@ -408,11 +427,11 @@ fn quits(input: &[u8]) -> bool {
 }
 
 /// Starts with the list of Markdown files under `root` instead of a file.
-pub fn browse(root: PathBuf) -> i32 {
-    start(PathBuf::new(), false, Some(root))
+pub fn browse(root: PathBuf, socket: Option<&Socket>) -> i32 {
+    start(PathBuf::new(), false, Some(root), None, socket)
 }
 
-fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
+fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, socket: Option<&Socket>) -> i32 {
     let (tx, rx) = mpsc::channel();
     let paused = Arc::new(AtomicBool::new(false));
     // Whether a Ctrl-C came while the screen was ours. Checked at delivery, not when the thread
@@ -583,6 +602,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         base,
         doc_px: 0,
         phase: 0,
+        tracked: None,
         cache,
         img_col: 0,
         img_cols: size.cols,
@@ -617,7 +637,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         history: Vec::new(),
         future: Vec::new(),
         restore_at: None,
-        land_on: None,
+        land_on: line.map(|n| Land::Line(n, 0)),
     };
     let mut leftover = leftover;
     if p.listing {
@@ -625,7 +645,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
         p.show();
         p.report();
         crate::sweep::spawn();
-        p.start_threads(leftover);
+        p.start_threads(leftover, socket);
         p.event_loop();
         p.shutdown();
         std::mem::forget(p);
@@ -671,7 +691,7 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
     } else if !p.stdin && !picker::listed(&p.file) {
         p.notify(&format!("Not a {} file, shown as Markdown", crate::config::get().file_list.names()));
     }
-    p.start_threads(leftover);
+    p.start_threads(leftover, socket);
     p.event_loop();
     p.shutdown();
     std::mem::forget(p);
@@ -679,12 +699,15 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>) -> i32 {
 }
 
 impl Viewer {
-    fn start_threads(&mut self, leftover: Vec<u8>) {
+    fn start_threads(&mut self, leftover: Vec<u8>, socket: Option<&Socket>) {
         let tx = self.tx.clone();
         let paused = self.paused.clone();
         let fd = self.tty.fd;
         let first = leftover;
         std::thread::spawn(move || input_loop(fd, tx, paused, first));
+        if let Some(Err(e)) = socket.map(|s| s.serve(self.tx.clone())) {
+            self.notify(&format!("Can't take requests: {}", crate::error::io(&e)));
+        }
         self.watch();
     }
 
@@ -747,9 +770,11 @@ impl Viewer {
                 (rested, idle) = (false, false);
                 self.last_event = Instant::now();
             }
-            // Only the last of a run of moves matters, so a fast pointer costs one hit-test per batch.
+            // Only the last of a run of moves, or of an editor's requests for one file, matters. A request for another
+            // file does nothing, so it can't replace one for this file.
             let is_move = |e: &Event| matches!(e, Event::Key(Key::Mouse(Click::Move, ..)));
-            let stale: Vec<bool> = events.windows(2).map(|w| is_move(&w[0]) && is_move(&w[1])).chain([false]).collect();
+            let same_stream = |a: &Event, b: &Event| matches!((a, b), (Event::Remote(a, None), Event::Remote(b, None)) if a.file == b.file && b.line.is_some());
+            let stale: Vec<bool> = events.windows(2).map(|w| is_move(&w[0]) && is_move(&w[1]) || same_stream(&w[0], &w[1])).chain([false]).collect();
             let mut need_show = false;
             for (e, _) in events.into_iter().zip(stale).filter(|(_, stale)| !stale) {
                 // Anything but a move can change what lies under a still pointer.
@@ -886,6 +911,16 @@ impl Viewer {
                 self.notify(&m);
                 false
             }
+            Event::Remote(req, None) => self.track(&req),
+            // Its client gave up, as when `e` opened an editor in place of the page.
+            Event::Remote(_, Some((came, _))) if came.elapsed() > ANSWER_LIMIT => false,
+            Event::Remote(req, Some((_, answer))) => {
+                trace::mark("remote request");
+                let done = self.obey(&req);
+                let show = matches!(done, Ok(true));
+                let _ = answer.send(done.map_or_else(|error| Reply::Error { error }, |_| self.whereabouts()));
+                show
+            }
             Event::Key(Key::Mouse(click, x, y)) if self.listing && click == Click::Move => {
                 self.hover_at = Some((self.spot(x, y), u32::MAX));
                 false
@@ -897,27 +932,14 @@ impl Viewer {
                 }
                 let k = in_cells(k, |x, y| self.spot(x, y));
                 let Some(p) = self.picker.as_mut() else { return false };
-                let pick = p.handle(k, self.size.cols, self.size.rows);
-                if pick == Pick::Close {
-                    p.halt();
-                }
-                match pick {
+                match p.handle(k, self.size.cols, self.size.rows) {
                     Pick::Nothing => false,
                     Pick::Redraw => true,
                     Pick::Open(path) => {
                         self.pick(path);
                         false
                     }
-                    Pick::Close if self.opened => {
-                        self.listing = false;
-                        self.report();
-                        self.end_preview();
-                        if !self.page_stale && !self.theme_stale() && self.app.toc_cols(self.size.cols) == self.img_col {
-                            return true;
-                        }
-                        self.rerender_keep();
-                        false
-                    }
+                    Pick::Close if self.opened => self.close_list(),
                     Pick::Close | Pick::Quit => {
                         self.user_quit();
                         false
@@ -1002,6 +1024,13 @@ impl Viewer {
     }
 
     fn act(&mut self, a: Action) -> bool {
+        if matches!(a, Action::Scroll | Action::Glide) && self.held().is_none() {
+            self.tracked = None;
+            // An editor's line can leave the rows a few px down, which would cut the page's top.
+            if self.app.scroll == 0 {
+                self.align_rows(0);
+            }
+        }
         match a {
             Action::Scroll => {
                 self.glide = None;
@@ -1495,6 +1524,8 @@ impl Viewer {
             }
             Press::Redraw(rects) => self.redraw(&rects),
             Press::Other => {
+                // What the reader clicked stays in place, not the editor's line.
+                self.tracked = None;
                 self.relayout();
                 false
             }
@@ -1590,12 +1621,18 @@ impl Viewer {
 
     /// Where the view is in the content, so a new layout can come back to it. None at the top.
     fn anchor(&self) -> Option<position::Anchor> {
-        let at_px = self.scroll_px();
-        if at_px > 0 { position::capture(&self.layout.blocks, f64::from(at_px) / self.scale) } else { None }
+        self.anchor_at(self.scroll_px())
     }
 
     fn history_anchors(&self) -> Vec<Option<position::Anchor>> {
-        self.app.history_rows().iter().map(|&r| if r > 0 { position::capture(&self.layout.blocks, f64::from(self.phase + r * self.cell_h) / self.scale) } else { None }).collect()
+        self.app.history_rows().iter().map(|&r| if r > 0 { self.anchor_at(self.phase + r * self.cell_h) } else { None }).collect()
+    }
+
+    fn anchor_at(&self, px: u32) -> Option<position::Anchor> {
+        // The view stops on whole cells, so the row it was sent to can start inside the first one.
+        let inside = f64::from(self.cell_h - 1) / self.scale;
+        let a = position::capture(&self.layout.rows, f64::from(px) / self.scale + inside).filter(|_| px > 0)?;
+        Some(position::Anchor { offset: a.offset - inside, ..a })
     }
 
     fn region(&self, (col, row): (u16, u16)) -> Region {
@@ -1614,8 +1651,19 @@ impl Viewer {
 
     /// Scrolls the page just measured to `anchor`, else to `fallback` device px.
     fn settle_at(&mut self, anchor: Option<position::Anchor>, fallback: u32) {
-        let px = anchor.and_then(|a| position::restore(&self.layout.blocks, a)).map_or(fallback, |y| self.px_of(y));
+        let px = anchor.and_then(|a| position::restore(&self.layout.rows, a)).map_or(fallback, |y| self.px_of(y));
         self.settle(px);
+    }
+
+    fn held(&self) -> Option<Tracked> {
+        self.tracked.filter(|t| t.scroll == self.app.scroll)
+    }
+
+    fn settle_held(&mut self, held: Option<Tracked>) -> bool {
+        let Some((t, px)) = held.and_then(|t| Some((t, self.level_px(t.line, t.row, true)?))) else { return false };
+        self.settle(px);
+        self.tracked = Some(Tracked { scroll: self.app.scroll, ..t });
+        true
     }
 
     fn restore_history(&mut self, anchors: &[Option<position::Anchor>], line: impl Fn(u32) -> u32) {
@@ -1625,7 +1673,7 @@ impl Viewer {
             .iter()
             .zip(anchors)
             .map(|(&r, a)| {
-                a.and_then(|a| position::restore(&self.layout.blocks, position::Anchor { line: line(a.line), offset: a.offset })).map_or(r, |y| self.px_of(y).saturating_sub(self.phase) / self.cell_h)
+                a.and_then(|a| position::restore(&self.layout.rows, position::Anchor { line: line(a.line), offset: a.offset })).map_or(r, |y| self.px_of(y).saturating_sub(self.phase) / self.cell_h)
             })
             .collect();
         self.app.set_history_rows(rows);
@@ -1693,19 +1741,19 @@ impl Viewer {
         }
     }
 
-    fn reload_if_changed(&mut self) {
+    fn reload_if_changed(&mut self) -> bool {
         let bytes = match read_page(&self.file, self.code) {
             Ok(bytes) => bytes,
             Err(why) if self.code && self.file.is_file() => {
                 self.app.file_found();
                 self.notify(&why);
-                return;
+                return false;
             }
             Err(_) => {
                 if self.app.file_lost() {
                     self.draw_chrome();
                 }
-                return;
+                return false;
             }
         };
         let was_missing = self.app.file_found();
@@ -1713,12 +1761,13 @@ impl Viewer {
             if was_missing {
                 self.draw_chrome();
             }
-            return;
+            return true;
         }
         let src = self.page_src(&bytes);
         self.render_doc(bytes, src, true);
         self.notify("Reloaded");
         trace::mark("reloaded");
+        true
     }
 
     fn base(&mut self) -> PathBuf {
@@ -1794,6 +1843,8 @@ impl Viewer {
     /// Lays out `src` in place of the page, keeping the reading position when `keep` is set.
     fn render_doc(&mut self, bytes: Vec<u8>, src: String, keep: bool) {
         self.page_stale = false;
+        // An editor sends its line before it saves, so the line counts in the new text already.
+        let held = self.held().filter(|_| keep);
         let code = if keep { self.engine.code_positions() } else { Vec::new() };
         let old = std::mem::take(&mut self.src);
         let Place { view: anchor, history, src: old_src } = match self.restore_at.take() {
@@ -1818,9 +1869,13 @@ impl Viewer {
         self.stamp = bytes;
         self.loaded = true;
         self.src = src;
-        let line = position::line_map(&old_src, &self.src);
+        // A code page's source starts with a fence that its line numbers leave out.
+        let (map, fence) = (position::line_map(&old_src, &self.src), u32::from(self.code));
+        let line = |n: u32| map(n + fence).saturating_sub(fence).max(1);
         let landing = self.land_on.take().and_then(|land| self.land_y(&land)).map_or(0, |y| self.px_of(y));
-        self.settle_at(anchor.map(|a| position::Anchor { line: line(a.line), offset: a.offset }), landing);
+        if !self.settle_held(held) {
+            self.settle_at(anchor.map(|a| position::Anchor { line: line(a.line), offset: a.offset }), landing);
+        }
         self.restore_history(&history, line);
         if self.app.toc_cols(self.size.cols) != toc {
             self.rerender_keep();
@@ -1915,13 +1970,15 @@ impl Viewer {
         if self.live() && read_page(&self.file, self.code).ok().is_none_or(|b| b != self.stamp) {
             return false;
         }
-        let anchor = self.anchor();
+        let (held, anchor) = (self.held(), self.anchor());
         let history = self.history_anchors();
         let (toc, css_width) = self.fit();
         self.engine.lay_out(self.frame(css_width));
         self.measure();
         self.stale_hover();
-        self.settle_at(anchor, 0);
+        if !self.settle_held(held) {
+            self.settle_at(anchor, 0);
+        }
         self.restore_history(&history, |l| l);
         if self.app.toc_cols(self.size.cols) != toc {
             self.rerender_keep();
@@ -1932,16 +1989,32 @@ impl Viewer {
     }
 
     fn settle(&mut self, scroll_px: u32) {
+        let scroll_px = if self.end_px() == 0 { 0 } else { scroll_px };
         self.glide = None;
         // A layout after the first (a <details> opened, a resize) can start fetches of its own.
         if self.late.is_none() && self.engine.pending_images() > 0 {
             self.late = Some(Instant::now() + LATE_LIMIT);
         }
-        self.phase = scroll_px % self.cell_h;
-        let headings: Vec<Heading> = self.layout.headings.iter().map(|(l, t, y)| Heading { level: *l, title: t.clone(), row: self.row_of(*y) }).collect();
-        self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.phase).div_ceil(self.cell_h), scroll_px / self.cell_h, &headings);
+        self.lay_rows(scroll_px % self.cell_h, scroll_px / self.cell_h);
         self.rerun_search();
         self.retile();
+    }
+
+    fn lay_rows(&mut self, phase: u32, scroll: u32) {
+        self.phase = phase;
+        let headings: Vec<Heading> = self.layout.headings.iter().map(|(l, t, y)| Heading { level: *l, title: t.clone(), row: self.row_of(*y) }).collect();
+        self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.phase).div_ceil(self.cell_h), scroll, &headings);
+    }
+
+    /// The view stops only on rows, so this shifts them by less than one to start one at `px`. Returns that row.
+    fn align_rows(&mut self, px: u32) -> u32 {
+        if px % self.cell_h != self.phase {
+            self.glide = None;
+            self.lay_rows(px % self.cell_h, self.app.scroll);
+            let rows = self.match_rows();
+            self.app.relocate_matches(rows);
+        }
+        px / self.cell_h
     }
 
     fn rerun_search(&mut self) {
@@ -1974,8 +2047,9 @@ impl Viewer {
 
     fn retile(&mut self) {
         let mut out = String::new();
-        let total = self.phase + self.app.doc_rows.max(1) * self.cell_h + app::PADDING_ROWS * self.cell_h;
-        self.cache.retile(&mut out, self.phase, total, self.tile_height(), self.cell_h);
+        // One more row, since `align_rows` can move the last one down by less than one.
+        let total = (self.doc_px.div_ceil(self.cell_h).max(1) + app::PADDING_ROWS + 1) * self.cell_h;
+        self.cache.retile(&mut out, total, self.tile_height(), self.cell_h);
         self.tty.write(out.as_bytes());
     }
 
@@ -2022,7 +2096,7 @@ impl Viewer {
             frees.push_str(&format!("{}{}", self.theme.palette.reset(), term::CLEAR));
             self.linked.clear();
         }
-        let todo = if self.app.help { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.phase, self.cell_h, &mut frees) };
+        let todo = if self.app.help { vec![] } else { self.cache.plan_bands(&vis, self.last_event.elapsed() >= FOLD_IDLE, self.cell_h, &mut frees) };
         self.cache.free_stale(&mut frees);
         if self.app.help {
             drop(loader);
@@ -2338,7 +2412,7 @@ impl Viewer {
 
     fn relayout(&mut self) {
         let scroll_px = self.scroll_px();
-        let anchor = self.anchor();
+        let (held, anchor) = (self.held(), self.anchor());
         let history = self.history_anchors();
         // The expanded diagram's box was measured on the old page.
         if self.app.collapse() {
@@ -2346,7 +2420,9 @@ impl Viewer {
         }
         self.measure();
         self.stale_hover();
-        self.settle_at(anchor, scroll_px);
+        if !self.settle_held(held) {
+            self.settle_at(anchor, scroll_px);
+        }
         self.restore_history(&history, |l| l);
         self.show();
         trace::mark("late content settled");
@@ -2401,7 +2477,7 @@ impl Viewer {
 
     fn edit(&mut self) {
         let before = self.stamp.clone();
-        let line = self.engine.source_line(self.view_css().0);
+        let line = self.top_line();
         self.leave_screen();
         trace::mark("editor start");
         let result = editor::run_at(&self.file, line);
@@ -2486,7 +2562,7 @@ impl Viewer {
                 return false;
             }
             link::Follow::Show(path, heading) => (path, heading.map(Land::Heading), false),
-            link::Follow::Code(path, line) => (path, line.map(Land::Line), true),
+            link::Follow::Code(path, line) => (path, line.map(|n| Land::Line(n, 0)), true),
         };
         if !self.stdin && self.code == code && std::fs::canonicalize(&self.file).is_ok_and(|f| f == path) {
             // At the heading or line, else the top, as opening the file would land.
@@ -2503,12 +2579,132 @@ impl Viewer {
     fn land_y(&self, land: &Land) -> Option<f64> {
         match land {
             Land::Heading(id) => page_land_y(self.engine.anchor_y(id), id, &self.layout.blocks),
-            Land::Line(n) => self.engine.code_line_y(0, *n),
+            Land::Line(n, row) => self.line_top(*n, *row, false),
         }
     }
 
-    /// Shows `bytes`, read from `path`, at the top or at the heading with id `heading`. The file shown before goes on
-    /// the Back history.
+    /// Where the view starts with line `n` level with row `row` of a terminal beside it. Leaves a cell free at the
+    /// bottom, since a line of text is taller than one.
+    fn line_top(&self, n: u32, row: u32, between: bool) -> Option<f64> {
+        let top = self.engine.line_y(n, between)?;
+        if row == 0 {
+            return Some(top);
+        }
+        let above = f64::from(row.min(self.viewport_rows().saturating_sub(2))) + CELL_BASELINE;
+        Some((self.engine.line_baseline(n, between)? - above * f64::from(self.cell_h) / self.scale).min(top))
+    }
+
+    fn level_px(&self, n: u32, row: u32, between: bool) -> Option<u32> {
+        Some(self.px_of(self.line_top(n, row, between)?).min(self.end_px()))
+    }
+
+    fn end_px(&self) -> u32 {
+        (self.doc_px + app::PADDING_ROWS * self.cell_h).saturating_sub(self.view_px())
+    }
+
+    /// Returns whether to show.
+    fn close_list(&mut self) -> bool {
+        if let Some(p) = &self.picker {
+            p.halt();
+        }
+        self.listing = false;
+        self.report();
+        self.end_preview();
+        if !self.page_stale && !self.theme_stale() && self.app.toc_cols(self.size.cols) == self.img_col {
+            return true;
+        }
+        self.rerender_keep();
+        false
+    }
+
+    /// Returns whether to show, or why nothing changed.
+    fn obey(&mut self, req: &Request) -> Result<bool, String> {
+        if let Some(path) = req.file.as_deref().filter(|p| !self.shows(p)) {
+            // Unlike a link, the sender is the user, so the file can be outside the repo.
+            let code = !picker::listed(path);
+            let bytes = if code { link::read_code(path) } else { link::read_text(path, u64::MAX) }?;
+            has_line(&path.file_name().unwrap_or_default().to_string_lossy(), &bytes, req.line)?;
+            self.uncover();
+            // Without the prompt, the letters the reader types next would run as keys.
+            let prompt = self.app.prompt.take();
+            self.open(path.to_path_buf(), bytes, req.line.map(|n| Land::Line(n, req.row)), code);
+            self.app.prompt = prompt;
+            return Ok(true);
+        }
+        if !self.opened {
+            return Err("no file is open".into());
+        }
+        let read = self.reload_if_changed();
+        if req.file.is_none() && req.line.is_none() {
+            return Ok(false);
+        }
+        if !read {
+            return Err(format!("can't read {}", self.name));
+        }
+        has_line(&self.name, &self.stamp, req.line)?;
+        let mut show = self.uncover();
+        if self.listing {
+            show |= self.close_list();
+        }
+        let Some(line) = req.line else { return Ok(show) };
+        let from = self.scroll_px();
+        if let Some(px) = self.level_px(line, req.row, false) {
+            let row = self.align_rows(px);
+            show |= self.jump_to(row);
+            // Again, since a jump to the first row undoes it.
+            self.align_rows(px);
+        }
+        Ok(show || self.scroll_px() != from)
+    }
+
+    fn uncover(&mut self) -> bool {
+        // Or a release would click what moved under the pointer.
+        self.drag = None;
+        let actions = self.app.uncover();
+        self.act_all(actions)
+    }
+
+    /// Help or the file list stays, and the page moves under it. Returns whether to show.
+    fn track(&mut self, req: &Request) -> bool {
+        let Some(line) = req.line else {
+            self.tracked = None;
+            return false;
+        };
+        if !self.opened || self.app.expanded || req.file.as_deref().is_some_and(|p| !self.shows(p)) {
+            return false;
+        }
+        let Some(px) = self.level_px(line, req.row, true) else { return false };
+        self.tracked = Some(Tracked { line, row: req.row, scroll: px / self.cell_h });
+        if px == self.scroll_px() {
+            return false;
+        }
+        self.drag = None;
+        let row = self.align_rows(px);
+        let mut actions = self.app.click();
+        actions.extend(self.app.scroll_to(row));
+        if self.app.help || self.listing {
+            self.draw_chrome();
+            return false;
+        }
+        self.act_all(actions);
+        true
+    }
+
+    fn shows(&self, path: &Path) -> bool {
+        self.opened && !self.stdin && std::fs::canonicalize(path).is_ok_and(|p| std::fs::canonicalize(&self.file).is_ok_and(|f| f == p))
+    }
+
+    /// A pixel down, since a line's start rounds to whole pixels.
+    fn top_line(&self) -> Option<u32> {
+        self.engine.source_line(f64::from(self.scroll_px() + 1) / self.scale)
+    }
+
+    fn whereabouts(&self) -> Reply {
+        let file = if self.stdin { PathBuf::from("-") } else { std::path::absolute(&self.file).unwrap_or_else(|_| self.file.clone()) };
+        Reply::Shows { file: file.display().to_string(), top: self.top_line().unwrap_or(1) }
+    }
+
+    /// The file shown before goes on the Back history.
     fn open(&mut self, path: PathBuf, bytes: Vec<u8>, land: Option<Land>, code: bool) {
         self.app.clear_forward();
         self.future.clear();
@@ -2576,6 +2772,7 @@ impl Viewer {
         self.src.clear();
         self.stamp.clear();
         self.restore_at = at;
+        self.tracked = None;
         if let Some(p) = &self.picker {
             p.halt();
         }

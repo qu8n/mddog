@@ -196,7 +196,6 @@ pub struct Page {
     pub hscroll: Vec<HScroll>,
     pub buttons: Vec<Button>,
     pub copies: Vec<String>,
-    pub code_lines: Vec<Vec<f32>>,
     pub diagrams: Vec<Diagram>,
     pub toggles: Vec<(f32, f32, f32, f32, usize)>,
     /// Pending remote images: layout asks, the viewer fetches.

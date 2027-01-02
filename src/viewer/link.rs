@@ -77,15 +77,19 @@ pub fn follow(url: &str, dir: &Path) -> Follow {
 pub const CODE_LIMIT: u64 = 1 << 20;
 
 pub fn read_code(path: &Path) -> Result<Vec<u8>, String> {
+    read_text(path, CODE_LIMIT)
+}
+
+pub fn read_text(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
     let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
     let cant = |e: std::io::Error| format!("Can't open {name}: {}", crate::error::io(&e));
     if !std::fs::metadata(path).map_err(cant)?.is_file() {
         return Err(format!("Not a text file: {name}"));
     }
     let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).map_err(cant)?, CODE_LIMIT + 1), &mut bytes).map_err(cant)?;
-    if bytes.len() as u64 > CODE_LIMIT {
-        return Err(format!("Too big to show: {name} is over {} MB", CODE_LIMIT >> 20));
+    std::io::Read::read_to_end(&mut std::io::Read::take(std::fs::File::open(path).map_err(cant)?, limit.saturating_add(1)), &mut bytes).map_err(cant)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("Too big to show: {name} is over {} MB", limit >> 20));
     }
     if crate::render::media::looks_binary(&bytes) {
         return Err(format!("Not a text file: {name}"));

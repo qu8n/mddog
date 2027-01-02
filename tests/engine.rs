@@ -930,7 +930,7 @@ fn a_row_that_wraps_on_screen_gets_no_number() {
 fn edit_position_stays_on_a_wrapped_code_line_until_the_next_line_starts() {
     let e = engine(&format!("# Heading\n\n```\n{}\nnext\n```\n", "x".repeat(400)));
     e.lay_out(Frame { width: 300.0, max_width: 300.0, wrap: true, ..e.frame() });
-    let next = e.code_line_y(0, 2).unwrap_or_else(|| unreachable!());
+    let next = e.line_y(5, false).unwrap();
     assert_eq!(e.source_line(0.0), Some(1));
     assert_eq!(e.source_line(next - 2.0), Some(4));
     assert_eq!(e.source_line(next), Some(5));
@@ -953,6 +953,39 @@ fn edit_position_uses_the_rendered_footnote_order() {
     let footnotes: Vec<_> = l.numbers.iter().filter(|&&(line, _)| line != 1).map(|&(line, y)| (line, e.source_line(y))).collect();
     assert_eq!(footnotes, [(5, Some(5)), (3, Some(3))]);
     assert_eq!(e.source_line(l.height), Some(3));
+}
+
+#[test]
+fn a_source_line_leads_to_its_own_row() {
+    let e = engine(&std::fs::read_to_string("tests/look/page.md").unwrap());
+    let lines: Vec<u32> = e.layout().numbers.iter().map(|n| n.0).collect();
+    assert!(lines.len() > 50, "{} numbered rows", lines.len());
+    for line in lines {
+        // Just below the top, since the page rounds to pixels.
+        assert_eq!(e.source_line(e.line_y(line, false).unwrap() + 0.6), Some(line));
+    }
+}
+
+#[test]
+fn a_source_line_with_no_row_lies_between_its_neighbors() {
+    let e = engine("intro[^n]\n\n[^n]: note\n\nlong\n\n\n\nend\n");
+    let y = |line| e.line_y(line, true).unwrap();
+    assert_eq!(y(7), f64::midpoint(y(5), y(9)));
+    assert!(y(5) < y(6) && y(6) < y(7));
+    assert!(e.line_y(3, false).unwrap() > y(9), "the footnote is drawn last");
+    assert!(y(2) < y(3) && y(3) < y(4) && y(4) < y(5), "moving past a footnote's source stays with the text around it");
+    let last = engine("intro[^n][^m]\n\nend\n\n[^n]: note\n    more\n\n[^m]: note\n");
+    let down: Vec<f64> = (3..=8).map(|line| last.line_y(line, true).unwrap()).collect();
+    assert!(down.is_sorted() && down[5] > down[2] && down[2] > down[0], "footnotes after all text are in order: {down:?}");
+    assert_eq!(last.line_y(6, false), last.line_y(5, false), "a footnote's second line is on its row");
+    assert_eq!(y(99), y(9));
+    assert_eq!(y(1), 0.0);
+    assert_eq!(engine("\n\nfirst\n").line_y(1, true), Some(0.0));
+    let base = |line| e.line_baseline(line, true).unwrap();
+    assert_eq!(base(7), f64::midpoint(base(5), base(9)));
+    assert!(base(1) > y(1) && base(9) > y(9));
+    let row = |line| e.line_y(line, false).unwrap();
+    assert_eq!((row(6), row(8), row(9), row(1)), (y(5), y(5), y(9), 0.0), "a single jump lands on a whole row");
 }
 
 #[test]
@@ -1017,31 +1050,6 @@ fn each_number_sits_on_its_rows_baseline() {
     for ((line, base), q) in l.numbers.iter().zip(["Head", "para", "item", "cell", "body", "code"]) {
         let r = word(&e, q);
         assert!(*base > r[1] && *base < r[1] + r[3], "line {line}: baseline {base} is outside {q:?} at {}..{}", r[1], r[1] + r[3]);
-    }
-}
-
-#[test]
-fn a_code_line_y_is_the_top_of_that_line() {
-    let lines: String = (1..=30).map(|n| format!("line {n:02}\n")).collect();
-    let wide = format!("```\n{}\n{lines}```\n", "w".repeat(400));
-    for wrap in [false, true] {
-        let e = Engine::new(640.0, 2.0, false);
-        e.load(
-            &format!("# Title\n\n```\n{lines}```\n\n{wide}"),
-            std::path::Path::new("."),
-            Frame { wrap, ..e.frame() },
-            mddog::theme::builtin("github-light").unwrap_or_else(|| unreachable!()),
-            mddog::render::doc::Callouts::Github,
-        );
-        for (block, n) in [(0, 1), (0, 20), (0, 30), (1, 2), (1, 31)] {
-            let y = e.code_line_y(block, n).unwrap();
-            let hits = e.search(&format!("line {:02}", n - block as u32), None);
-            let top = hits[block][0][1];
-            assert!(top >= y && top < y + 20.0, "wrap {wrap}: block {block} line {n} at {y}, its text at {top}");
-        }
-        assert_eq!(e.code_line_y(0, 0), e.code_line_y(0, 1));
-        assert_eq!(e.code_line_y(0, 999), e.code_line_y(0, 31));
-        assert_eq!(e.code_line_y(2, 1), None);
     }
 }
 

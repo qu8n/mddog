@@ -165,7 +165,7 @@ impl Cache {
     }
 
     /// Cuts the page into tiles of `tile_h`, each sent with one more cell row below it (see `Tile::post`).
-    pub fn retile(&mut self, out: &mut String, top: u32, total: u32, tile_h: u32, cell_h: u32) -> u32 {
+    pub fn retile(&mut self, out: &mut String, total: u32, tile_h: u32, cell_h: u32) -> u32 {
         for t in &mut self.tiles {
             for id in t.release().0.into_iter().chain(t.stale.drain(..)) {
                 if self.placed.contains(&id) {
@@ -179,7 +179,7 @@ impl Cache {
         self.tiles.clear();
         self.resident = 0;
         (self.cell_h, self.total) = (cell_h, total);
-        let mut top = top;
+        let mut top = 0;
         while top < total {
             let height = tile_h.min(total - top);
             self.tiles.push(Tile::new(top, height, cell_h.min(total - top - height)));
@@ -229,14 +229,14 @@ impl Cache {
         }
     }
 
-    pub fn plan_bands(&mut self, vis: &[usize], idle: bool, phase: u32, cell_h: u32, frees: &mut String) -> Vec<(usize, u32, u32)> {
+    pub fn plan_bands(&mut self, vis: &[usize], idle: bool, cell_h: u32, frees: &mut String) -> Vec<(usize, u32, u32)> {
         let mut todo = Vec::new();
         for (i, t) in self.tiles.iter_mut().enumerate() {
             if t.dirty.is_empty() {
                 continue;
             }
             let end = t.top + t.height + t.post;
-            let dirty: Vec<(u32, u32)> = t.dirty.drain(..).map(|(a, b)| (phase + (a - phase) / cell_h * cell_h, (phase + (b - phase).div_ceil(cell_h) * cell_h).min(end))).collect();
+            let dirty: Vec<(u32, u32)> = t.dirty.drain(..).map(|(a, b)| (a / cell_h * cell_h, (b.div_ceil(cell_h) * cell_h).min(end))).collect();
             let old: Vec<(u32, u32)> = t.bands.iter().map(|b| (b.top, b.top + b.height)).collect();
             let (spans, gone) = join_bands(&dirty, &old);
             let kept = (0..old.len()).filter(|k| !gone.contains(k));
@@ -477,7 +477,7 @@ mod tests {
 
     fn cache(bands: bool) -> Cache {
         let mut c = Cache::new(900, bands, Medium::Direct, 1);
-        assert_eq!(c.retile(&mut String::new(), 0, 400, 100, 10), 400);
+        assert_eq!(c.retile(&mut String::new(), 400, 100, 10), 400);
         c
     }
 
@@ -513,7 +513,7 @@ mod tests {
         let mut c = cache(true);
         upload(&mut c, 0, &[], 0);
         c.invalidate(45, 55);
-        assert_eq!(c.plan_bands(&[0], false, 0, 10, &mut String::new()), vec![(0, 40, 20)]);
+        assert_eq!(c.plan_bands(&[0], false, 10, &mut String::new()), vec![(0, 40, 20)]);
         let mut b = Batch { keep: &[0], mid: 0, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
         c.upload_band(0, 40, 20, &mut b);
         assert!(c.has_bands() && c.resident() == 600, "{}", c.resident());
@@ -585,11 +585,11 @@ mod tests {
     fn a_view_between_cells_draws_each_row_once_at_one_to_one() {
         for ch in [10, 7] {
             let mut c = Cache::new(usize::MAX, false, Medium::Direct, 1);
-            c.retile(&mut String::new(), 3, 3 + 40 * ch, 10 * ch, ch);
+            c.retile(&mut String::new(), 40 * ch, 10 * ch, ch);
             for i in 0..4 {
                 upload(&mut c, i, &[], 0);
             }
-            for sp in 3..3 + 32 * ch {
+            for sp in 0..32 * ch {
                 let v = View { scroll_px: sp, bottom: sp + 8 * ch, cell_h: ch, col: 0, cols: 10, width: 1 };
                 let mut out = String::new();
                 c.place(&c.visible(&v), &v, &mut out);
@@ -613,7 +613,7 @@ mod tests {
         upload(&mut c, 0, &[], 0);
         upload(&mut c, 1, &[0], 0);
         c.invalidate(100, 104);
-        assert_eq!(c.plan_bands(&[0, 1], false, 0, 10, &mut String::new()), vec![(0, 100, 10), (1, 100, 10)]);
+        assert_eq!(c.plan_bands(&[0, 1], false, 10, &mut String::new()), vec![(0, 100, 10), (1, 100, 10)]);
     }
 
     #[test]
@@ -621,7 +621,7 @@ mod tests {
         let mut c = cache(true);
         upload(&mut c, 1, &[], 100);
         c.invalidate(130, 135);
-        let todo = c.plan_bands(&[1], false, 0, 10, &mut String::new());
+        let todo = c.plan_bands(&[1], false, 10, &mut String::new());
         assert_eq!(todo, vec![(1, 130, 10)]);
         let mut b = Batch { keep: &[1], mid: 100, snap: &mut snap, bytes: Vec::new(), cmds: String::new() };
         c.upload_band(1, 130, 10, &mut b);
@@ -665,7 +665,7 @@ mod tests {
     #[test]
     fn a_full_cache_follows_the_view_and_then_rests() {
         let mut c = Cache::new(1320, false, Medium::Direct, 1);
-        c.retile(&mut String::new(), 0, 1000, 100, 10);
+        c.retile(&mut String::new(), 1000, 100, 10);
         for (scroll, want) in [(0, [0, 1, 2]), (400, [3, 4, 5]), (700, [6, 7, 8]), (400, [3, 4, 5])] {
             let v = view(scroll);
             let vis = c.visible(&v);

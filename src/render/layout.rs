@@ -794,11 +794,6 @@ impl<'a> Layouter<'a> {
             }
         }
         let ty0 = y0 + pad_y;
-        let mut tops = vec![ty0; lines.len()];
-        for (ri, &(li, _, _)) in rows.iter().enumerate().rev() {
-            tops[li] = ty0 + ri as f32 * lh;
-        }
-        self.page.code_lines.push(tops);
         for (ri, (li, bs, be)) in rows.iter().enumerate() {
             let line = lines[*li];
             let top = ty0 + ri as f32 * lh;

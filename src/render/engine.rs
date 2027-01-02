@@ -9,7 +9,7 @@ use crate::render::bidi;
 use crate::render::doc::{self, Doc};
 use crate::render::images::Images;
 use crate::render::layout::{self, Opts, place_bar};
-use crate::render::page::{BtnKind, HScroll, Kind, NO_TEXT, Page};
+use crate::render::page::{BtnKind, HScroll, Kind, NO_TEXT, Page, SourceRow};
 use crate::render::raster::{self, Ctx, Expanded, Label, Overlay};
 use crate::render::svg::render_view;
 use crate::render::text::Fonts;
@@ -45,6 +45,8 @@ pub type Rect = [f64; 4];
 #[derive(Default)]
 pub struct Layout {
     pub blocks: Vec<Block>,
+    /// Each numbered row with the lines up to the next one in its block, from the top down.
+    pub rows: Vec<Block>,
     pub texts: Vec<String>,
     pub headings: Vec<(u8, String, f64)>,
     pub height: f64,
@@ -138,6 +140,23 @@ const ZOOM_STEP: f32 = 1.5625;
 /// one stays within it.
 fn clamp_view(o: f32, view: f32, content: f32) -> f32 {
     if view >= content { o.clamp(content - view, 0.0) } else { o.clamp(0.0, content - view) }
+}
+
+fn rows(p: &Page, scale: f64) -> Vec<Block> {
+    let mut tops: Vec<(f32, u32)> = p.numbers.iter().map(|row| (row.top, row.line)).collect();
+    tops.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // Footnotes are drawn out of source order.
+    let mut lines: Vec<u32> = tops.iter().map(|row| row.1).collect();
+    lines.sort_unstable();
+    let mut blocks: Vec<(u32, u32)> = p.blocks.iter().map(|b| (b.start, b.end)).collect();
+    blocks.sort_unstable();
+    let last_line = |line: u32| {
+        let block = blocks[..blocks.partition_point(|b| b.0 <= line)].last().map_or(line, |b| b.1);
+        let next = lines.get(lines.partition_point(|&l| l <= line)).map_or(u32::MAX, |l| l - 1);
+        block.min(next).max(line)
+    };
+    let bottoms = tops.iter().skip(1).map(|row| row.0).chain([p.h]);
+    tops.iter().zip(bottoms).map(|(&(top, line), bottom)| Block { start: line, end: last_line(line), top: f64::from(top) / scale, height: f64::from(bottom - top) / scale }).collect()
 }
 
 impl Engine {
@@ -457,12 +476,42 @@ impl Engine {
         let p = &st.page;
         let s = self.scale();
         Layout {
+            rows: rows(p, s),
             blocks: p.blocks.iter().map(|b| Block { start: b.start, end: b.end, top: f64::from(b.top) / s, height: f64::from(b.h) / s }).collect(),
             texts: p.blocks.iter().map(|b| p.text_str(b.tx.0, b.tx.1.min(b.tx.0 + 200))).collect(),
             headings: p.heads.iter().map(|h| (h.level, h.text.clone(), f64::from(h.y) / s)).collect(),
             height: f64::from(p.h) / s,
             numbers: p.numbers.iter().map(|row| (row.line, f64::from(row.baseline) / s)).collect(),
         }
+    }
+
+    /// Where source `line` is drawn, in CSS pixels. A line with no row is on the row before it, or `between` its
+    /// neighbors for a caller that moves by line.
+    pub fn line_y(&self, line: u32, between: bool) -> Option<f64> {
+        let y = self.line_at(line, between, |row| row.top)?;
+        // The first row brings the page's top margin.
+        let first = self.st.borrow().page.numbers.iter().all(|row| row.top >= y);
+        Some(if first { 0.0 } else { f64::from(y) / self.scale() })
+    }
+
+    pub fn line_baseline(&self, line: u32, between: bool) -> Option<f64> {
+        Some(f64::from(self.line_at(line, between, |row| row.baseline)?) / self.scale())
+    }
+
+    fn line_at(&self, line: u32, between: bool, y: impl Fn(&SourceRow) -> f32) -> Option<f32> {
+        let st = self.st.borrow();
+        let page = &st.page;
+        // Footnotes are drawn at the page's end. Moving by line past one amid the text must not jump there and back.
+        let end = page.blocks.iter().rfind(|b| b.start > 0).map_or(f32::INFINITY, |b| b.top + b.h);
+        let all = !between || !page.numbers.iter().any(|row| row.top < end && row.line > line);
+        let rows = || page.numbers.iter().filter(|row| all || row.top < end);
+        rows().find(|row| row.line == line).map(&y).or_else(|| {
+            let next = rows().filter(|row| row.line > line).min_by_key(|row| row.line);
+            let Some(prev) = rows().filter(|row| row.line < line).max_by_key(|row| row.line) else { return next.map(&y) };
+            let next = next.filter(|_| between);
+            let part = |next: &SourceRow| (line - prev.line) as f32 / (next.line - prev.line) as f32;
+            Some(next.map_or(y(prev), |next| y(prev) + (y(next) - y(prev)).max(0.0) * part(next)))
+        })
     }
 
     /// The 1-based source line at `y` CSS pixels.
@@ -633,13 +682,6 @@ impl Engine {
             find(&id).or_else(|| find(&doc::slug(&id)))
         })?;
         Some(f64::from(y) / self.scale()).filter(|y| *y >= 0.0)
-    }
-
-    pub fn code_line_y(&self, block: usize, line: u32) -> Option<f64> {
-        let st = self.st.borrow();
-        let tops = st.page.code_lines.get(block)?;
-        let i = (line.max(1) as usize - 1).min(tops.len().checked_sub(1)?);
-        Some(f64::from(tops[i]) / self.scale())
     }
 
     /// Changes the selection. Returns how many rects the old selection had, then its rects and the new one's.

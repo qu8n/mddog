@@ -84,6 +84,15 @@ impl Walk {
         self
     }
 
+    fn remote(&mut self, args: &[&str]) -> &mut Walk {
+        self.log = format!("{} remote {args:?}", self.log);
+        let from = self.traced().len();
+        let asked = std::process::Command::new(env!("CARGO_BIN_EXE_mdd")).current_dir(&self.dir).args(["--remote", "s"]).args(args).status().unwrap();
+        assert!(asked.success(), "after {}", self.log);
+        self.rest(from, "mark remote request");
+        self
+    }
+
     fn resize(&mut self, cols: u16, rows: u16, cell: (u16, u16)) -> &mut Walk {
         self.log = format!("{} {cols}x{rows}@{}", self.log, cell.1);
         // A notice that ends during the resize is drawn for the old size.
@@ -187,4 +196,19 @@ fn walk_in_herdr() {
 #[test]
 fn walk_in_ghostty() {
     walk("ghostty", "ghostty 1.3.0", &[]);
+}
+
+#[test]
+fn walk_from_outside() {
+    let mut w = Walk::start("remote", "libghostty", &[("TERM_PROGRAM", "herdr")], &[("a.md", &page(12)), ("b.md", B)], &["--listen", "s", "+20", "a.md"]);
+    w.fresh();
+    w.keys("G").remote(&["+30"]).fresh();
+    w.keys("?").remote(&["+40"]).fresh();
+    w.keys("\x10").remote(&["+20"]).fresh();
+    w.keys("\x10").remote(&["b.md"]).fresh();
+    w.keys("\x7f").keys("T").keys("j").remote(&["+40"]).fresh();
+    w.keys("gg").keys("f").remote(&["+30"]).fresh();
+    w.keys("t").remote(&["+7", "b.md"]).fresh();
+    w.keys("/nee").remote(&["+50", "a.md"]).keys("dle\r").fresh();
+    w.quit();
 }

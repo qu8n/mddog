@@ -8,8 +8,8 @@ use mddog::*;
 use std::io::{IsTerminal, Read};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: mdd [file.md|dir]
-       command | mdd";
+const USAGE: &str = "usage: mdd [+LINE] [file.md|dir]
+       command | mdd [+LINE]";
 
 const HELP: &str = "View Markdown in your terminal the way a browser renders it.
 
@@ -22,6 +22,11 @@ Usage
 Options
   -h, --help                show this help
   -V, --version             show the version
+  +LINE                     open the file with this source line at the top
+  --listen SOCKET           take requests from other programs on this Unix socket
+  --remote SOCKET [+LINE] [file.md]
+                            scroll the mdd that listens there to a line, or open a file in it.
+                            With neither, prints its file and the line at the top
   --render out.png file.md  draw the page to a PNG. Prints its first row and the last --scroll.
                             Takes --cols N, --rows N, --scroll ROW, --theme dark|light
 
@@ -38,6 +43,7 @@ fn main() {
     let mut headless: Option<u16> = None;
     let mut webp = false;
     let mut render: Option<PathBuf> = None;
+    let (mut listen, mut remote, mut line): (Option<PathBuf>, Option<PathBuf>, Option<u32>) = (None, None, None);
     let (mut cols, mut rows, mut scroll, mut dark): (Option<u16>, Option<u16>, Option<u32>, Option<bool>) = (None, None, None, None);
     let cells = |name: &str, v: Option<String>| v.and_then(|n| n.parse().ok()).filter(|n: &u16| (1..=1000).contains(n)).unwrap_or_else(|| usage(&format!("{name} needs a number from 1 to 1000")));
     let mut args = std::env::args().skip(1);
@@ -51,6 +57,10 @@ fn main() {
             "--render" if options => match args.next().filter(|p| !p.is_empty()) {
                 Some(p) => render = Some(PathBuf::from(p)),
                 None => usage("--render needs a file to write"),
+            },
+            "--listen" | "--remote" if options => match args.next().filter(|p| !p.is_empty()) {
+                Some(p) => *(if arg == "--listen" { &mut listen } else { &mut remote }) = Some(PathBuf::from(p)),
+                None => usage(&format!("{arg} needs the path of a socket")),
             },
             "--cols" if options => cols = Some(cells("--cols", args.next())),
             "--rows" if options => rows = Some(cells("--rows", args.next())),
@@ -75,24 +85,46 @@ fn main() {
             "-" => files.push(arg),
             _ if options && arg.starts_with('-') => usage(&format!("unknown option {arg}. To open a file whose name starts with -, use ./{arg} or -- {arg}")),
             "" => usage("the file name is empty"),
+            _ if options && arg.len() > 1 && arg.strip_prefix('+').is_some_and(|n| n.bytes().all(|b| b.is_ascii_digit())) => match arg[1..].parse().unwrap_or(u32::MAX) {
+                0 => usage("lines count from 1"),
+                n => line = Some(n),
+            },
             _ => files.push(arg),
         }
     }
     let joined = files.join(" ");
     let file = match &files[..] {
-        [] if stdin_is_tty() => String::new(),
+        [] if remote.is_some() || stdin_is_tty() => String::new(),
         [] => "-".to_string(),
         [f] => f.clone(),
         _ if files.len() > 1 && Path::new(&joined).exists() => fail(&format!("got {} files, but \"{joined}\" is one file. Put quotes around a name that has spaces", files.len())),
         _ => fail(&format!("can open only one file at a time, but got {}: {}", files.len(), files.join(", "))),
     };
-    config::load().unwrap_or_else(|e| fail(&format!("config: {e}")));
     if webp && headless.is_none() {
         usage("--webp needs --headless");
     }
     if render.is_none() && (cols.is_some() || rows.is_some() || scroll.is_some() || dark.is_some()) {
         usage("--cols, --rows, --scroll and --theme need --render");
     }
+    let draws = headless.is_some() || render.is_some();
+    if (listen.is_some() || remote.is_some()) && draws || listen.is_some() && remote.is_some() {
+        usage("--listen and --remote don't go together, nor with --headless or --render");
+    }
+    if let Some(socket) = remote {
+        if file == "-" {
+            usage("--remote needs a file, not standard input");
+        }
+        std::process::exit(ask(&socket, &file, line));
+    }
+    if let Some(n) = line {
+        if draws {
+            usage("+LINE doesn't go with --headless or --render");
+        }
+        if file.is_empty() || Path::new(&file).is_dir() {
+            usage(&format!("+{n} needs a file to view. To open a file with that name, use ./+{n}"));
+        }
+    }
+    config::load().unwrap_or_else(|e| fail(&format!("config: {e}")));
     if let Some(out) = render {
         if headless.is_some() || webp {
             usage("--render can't go with --headless or --webp");
@@ -117,24 +149,45 @@ fn main() {
         eprintln!("{}", fit(&why));
         std::process::exit(1);
     }
+    let serve = |view: &dyn Fn(Option<&remote_control::Socket>) -> i32| match listen.as_deref().map(remote_control::bind).transpose() {
+        Ok(socket) => view(socket.as_ref()),
+        Err(e) => {
+            complain(&e);
+            1
+        }
+    };
     if file.is_empty() || (file != "-" && Path::new(&file).is_dir()) {
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let root = if file.is_empty() { viewer::picker::scope(&cwd, &cwd) } else { std::fs::canonicalize(&file).unwrap_or_else(|_| PathBuf::from(&file)) };
-        std::process::exit(view::browse(root));
+        std::process::exit(serve(&|socket| view::browse(root.clone(), socket)));
     }
     let code = if file == "-" {
         if stdin_is_tty() {
             eprintln!("{}", fit("mdd: reading Markdown from the keyboard. Type it, then press Ctrl-D to open it, or Ctrl-C to quit."));
         }
         let path = stdin_copy().unwrap_or_else(|e| fail(&e));
-        let code = view::run(path.clone(), true);
+        let code = serve(&|socket| view::run(path.clone(), true, line, socket));
         let _ = std::fs::remove_file(path);
         code
     } else {
         check_file(Path::new(&file)).unwrap_or_else(|e| fail(&e));
-        view::run(PathBuf::from(file), false)
+        serve(&|socket| view::run(PathBuf::from(&file), false, line, socket))
     };
     std::process::exit(code);
+}
+
+fn ask(socket: &Path, file: &str, line: Option<u32>) -> i32 {
+    let file = (!file.is_empty()).then(|| std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file)));
+    let report = file.is_none() && line.is_none();
+    match remote_control::ask(socket, remote_control::Request { line, file, ..Default::default() }) {
+        Ok((file, line)) if report => println!("{}:{line}", term::printable(&file)),
+        Ok(_) => {}
+        Err(e) => {
+            complain(&e);
+            return 1;
+        }
+    }
+    0
 }
 
 fn stdin_is_tty() -> bool {
@@ -234,8 +287,12 @@ fn usage(msg: &str) -> ! {
 }
 
 fn fail(msg: &str) -> ! {
-    eprintln!("{}", fit(&format!("mdd: {}", term::printable(msg))));
+    complain(msg);
     std::process::exit(2);
+}
+
+fn complain(msg: &str) {
+    eprintln!("{}", fit(&format!("mdd: {}", term::printable(msg))));
 }
 
 fn fit(msg: &str) -> String {

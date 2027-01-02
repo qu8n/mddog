@@ -29,6 +29,8 @@ pub enum Event {
     /// A file list preview finished drawing.
     Previewed,
     Notice(String),
+    /// When it came and where its answer goes, or none for a `follow` request.
+    Remote(crate::remote_control::Request, Option<(std::time::Instant, std::sync::mpsc::Sender<crate::remote_control::Reply>)>),
     /// Every byte the terminal sent up to this count is handled. Only for a traced run.
     Taken(usize),
     Quit,

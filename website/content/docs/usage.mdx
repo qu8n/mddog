@@ -6,6 +6,7 @@ description: Start mdd with a file, a directory, or standard input.
 ```sh
 mdd                          # pick from the Markdown files in the current repo or directory
 mdd README.md                # view a specific file
+mdd +42 README.md            # view a specific file at line 42
 mdd docs                     # pick from the Markdown files in a specific directory
 cat notes.md | mdd           # view standard input
 cat note1.md note2.md | mdd  # view several files as one page
@@ -24,6 +25,35 @@ mddog opens only local files. To view a file from the web, pipe it in:
 ```sh
 curl -sL https://example.com/README.md | mdd
 ```
+
+## Scroll mddog from another program
+
+An editor, a script, or a coding agent can point an open mddog at a source line. Open the file with a socket path of your choice, then send requests to it:
+
+```sh
+mdd --listen /tmp/plan.sock plan.md       # in one pane
+mdd --remote /tmp/plan.sock +42           # in another: scroll to line 42
+mdd --remote /tmp/plan.sock +7 notes.md   # open another file at line 7
+mdd --remote /tmp/plan.sock               # print the file and line on screen
+```
+
+`--remote` prints nothing and exits with 0 once the page has moved. It exits with 1 and says why when it can't, for example when the file has fewer lines or no mddog listens. A file whose name doesn't end in `.md` or `.markdown` opens as source code, unless [`file_list.extensions`](/docs/config#file-list-extensions) has its extension. Press `Backspace` in mddog to go back to where you were. Only your user can connect to the socket.
+
+A program that sends many requests can write to the socket itself, one JSON object per line. Every field is optional, but `follow` needs `line`:
+
+| Field | Description |
+|---|---|
+| `line` | The source line to show, from 1 |
+| `file` | The file's absolute path. Without it, the file on screen |
+| `row` | How many terminal rows below the top of the view to put the line. The default is `0`, the top. An editor in a split beside mddog sends its cursor's screen row, so the two line up |
+| `follow` | `true` for an editor that sends its `line` on each move. mddog keeps only the newest request, doesn't answer, and ignores a file that isn't on screen. A line past the end goes to the end. While the connection is open, the line stays level when the page reloads or changes size, until you scroll in mddog |
+
+Without `follow`, mddog answers each request in order, on one line:
+
+- `{"file":"/home/you/plan.md","top":42}` has the file on screen and the source line at the top of the view. To get it without moving the page, send `{}`
+- `{"error":"plan.md has 40 lines"}` says why nothing moved. A line that isn't a valid request gets one too, even with `follow`
+
+Keep the connection open to send more requests. For a full example, see [Neovim](/docs/neovim).
 
 ## Pick a Markdown file
 
@@ -48,6 +78,9 @@ You can also run `mdd -` with nothing piped in, type Markdown, then press `Ctrl-
 |---|---|
 | `-h`, `--help` | Show the help |
 | `-V`, `--version` | Show the version |
+| `+N` | Open the file at source line `N` |
+| `--listen SOCKET` | Take requests from other programs on this Unix socket |
+| `--remote SOCKET` | Send a line, a file, or both to the `mdd` that listens on this socket |
 | `--` | Treat every argument after it as a file name |
 
 ## In the viewer

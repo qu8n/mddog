@@ -290,6 +290,22 @@ impl App {
         std::mem::take(&mut self.expanded)
     }
 
+    /// The find prompt stays.
+    pub fn uncover(&mut self) -> Vec<Action> {
+        let mut a = self.click();
+        if self.collapse() {
+            a.push(Action::Collapse);
+        }
+        if std::mem::take(&mut self.help) {
+            self.help_top = 0;
+            a.push(Action::Help);
+        }
+        if self.themes.is_some() {
+            a.push(Action::CloseThemes);
+        }
+        a
+    }
+
     pub fn show_notice(&mut self, text: &str, click: OnClick) {
         self.notice = Some(Notice { text: text.to_string(), click });
     }

@@ -263,6 +263,11 @@ impl Marker {
     }
 }
 
+/// Counts as an editor does: an empty file has one line, and a final line break starts none.
+pub fn count_lines(src: &str) -> usize {
+    line_breaks(src) + usize::from(!src.ends_with(['\n', '\r']))
+}
+
 /// Line breaks in `s`, where `\r\n`, `\n` and a lone `\r` each count as one.
 fn line_breaks(s: &str) -> usize {
     s.matches('\n').count() + s.matches('\r').count() - s.matches("\r\n").count()
@@ -1848,6 +1853,13 @@ mod tests {
         let src = "text\n\n---\n\n> <hr>\n>\n> $$\n> x\n> $$\n\n- a\n\n  ```math\n  y\n  ```\n\n  ```\n  ```\n\n$$z$$\n";
         let want = [("p", vec![1]), ("rule", vec![3]), ("rule", vec![5]), ("math", vec![7]), ("list", vec![11]), ("p", vec![11]), ("math", vec![13]), ("code", vec![17]), ("math", vec![20])];
         assert_eq!(lines(src), want);
+    }
+
+    #[test]
+    fn lines_count_as_in_an_editor() {
+        for (src, n) in [("", 1), ("\n", 1), ("a", 1), ("a\nb", 2), ("a\r\nb\r\n", 2), ("a\rb\r", 2), ("a\n\n", 2)] {
+            assert_eq!(super::count_lines(src), n, "{src:?}");
+        }
     }
 
     #[test]
