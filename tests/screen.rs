@@ -208,6 +208,9 @@ fn walk_from_outside() {
     w.keys("\x10").remote(&["b.md"]).fresh();
     w.keys("\x7f").keys("T").keys("j").remote(&["+40"]).fresh();
     w.keys("gg").keys("f").remote(&["+30"]).fresh();
+    w.keys("40G").fresh();
+    w.keys("12gg").keys("\x7f").fresh();
+    w.keys("7").keys("\x1b").fresh();
     w.keys("t").remote(&["+7", "b.md"]).fresh();
     w.keys("/nee").remote(&["+50", "a.md"]).keys("dle\r").fresh();
     w.quit();

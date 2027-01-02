@@ -137,17 +137,26 @@ pub struct Heading {
 pub struct Entry {
     /// How many headings above it, still open, have a smaller level.
     pub depth: u8,
-    /// Whether digits, `J`, and `K` jump to it.
+    /// Whether `J` and `K` jump to it.
     pub root: bool,
     pub title: String,
     pub row: u32,
 }
 
+/// The row at the view's top, and how many px the rows sit down the page.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop {
+    pub row: u32,
+    pub shift: u32,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    Align(Stop),
     Scroll,
     /// A scroll that may glide: a jump of several rows from a key.
     Glide,
+    Line(u32),
     Status,
     Search(String),
     ClearSearch,
@@ -184,6 +193,7 @@ pub enum Action {
 pub struct App {
     pub labels: Option<Labels>,
     pub scroll: u32,
+    pub shift: u32,
     pub doc_rows: u32,
     pub viewport: u32,
     pub prompt: Option<String>,
@@ -210,11 +220,12 @@ pub struct App {
     pub forward_file: bool,
     pub themes: Option<super::themes::List>,
     last_query: String,
-    back: Vec<u32>,
-    forward: Vec<u32>,
+    back: Vec<Stop>,
+    forward: Vec<Stop>,
     pinned: Option<usize>,
     prefix: Option<char>,
-    numkey: Option<(char, usize)>,
+    /// Typed before `G` or `gg`.
+    pub count: Option<u32>,
     pub keys: Keymap,
 }
 
@@ -264,10 +275,8 @@ impl App {
 
     pub fn click(&mut self) -> Vec<Action> {
         self.prefix = None;
-        match self.labels.take() {
-            Some(_) => vec![Action::EndLabels],
-            None => vec![],
-        }
+        let number = self.count.take().map(|_| Action::Status);
+        number.into_iter().chain(self.labels.take().map(|_| Action::EndLabels)).collect()
     }
 
     pub fn modal_click(&mut self, press: bool, on_hint: bool) -> Option<Vec<Action>> {
@@ -390,14 +399,9 @@ impl App {
         std::mem::replace(self, next)
     }
 
-    fn reset_nav(&mut self) {
-        self.numkey = None;
-        self.pinned = None;
-    }
-
     pub fn scroll_to(&mut self, row: u32) -> Vec<Action> {
         let s = row.min(self.max_scroll());
-        self.reset_nav();
+        self.pinned = None;
         if s == self.scroll {
             return vec![Action::Status];
         }
@@ -406,10 +410,29 @@ impl App {
         vec![Action::Scroll]
     }
 
+    fn stop(&self) -> Stop {
+        Stop { row: self.scroll, shift: self.shift }
+    }
+
+    /// Returns also the place it left, or None when it didn't move.
+    fn go_to(&mut self, to: Stop) -> (Vec<Action>, Option<Stop>) {
+        let from = self.stop();
+        let mut a = self.scroll_to(to.row);
+        let moved = self.scroll != from.row || to.shift != from.shift;
+        // A plain scroll to the first row goes to the page's very top.
+        if to.shift != from.shift || (moved && to.row == 0 && to.shift > 0) {
+            a.insert(0, Action::Align(to));
+        }
+        (a, moved.then_some(from))
+    }
+
     pub fn jump(&mut self, row: u32) -> Vec<Action> {
-        let from = self.scroll;
-        let a = self.scroll_to(row);
-        if self.scroll != from {
+        self.jump_to(Stop { row, shift: if row == 0 { 0 } else { self.shift } })
+    }
+
+    pub fn jump_to(&mut self, to: Stop) -> Vec<Action> {
+        let (a, left) = self.go_to(to);
+        if let Some(from) = left {
             self.clear_forward();
             if self.back.last() != Some(&from) {
                 self.back.push(from);
@@ -426,37 +449,31 @@ impl App {
         self.forward_file = false;
     }
 
-    /// The rows Back returns to, oldest first, then the rows Forward returns to, furthest first.
-    pub fn history_rows(&self) -> Vec<u32> {
+    /// Where Back returns to, oldest first, then where Forward returns to, furthest first.
+    pub fn history(&self) -> Vec<Stop> {
         [self.back.as_slice(), &self.forward].concat()
     }
 
-    pub fn set_history_rows(&mut self, mut rows: Vec<u32>) {
-        self.forward = rows.split_off(self.back.len().min(rows.len()));
-        self.back = rows;
+    pub fn set_history(&mut self, mut stops: Vec<Stop>) {
+        self.forward = stops.split_off(self.back.len().min(stops.len()));
+        self.back = stops;
     }
 
     fn go_back(&mut self) -> Vec<Action> {
-        let Some(row) = self.back.pop() else {
+        let Some(to) = self.back.pop() else {
             return vec![if self.back_file { Action::BackFile } else { Action::Notice("Nothing to go back to".into()) }];
         };
-        let from = self.scroll;
-        let a = self.scroll_to(row);
-        if self.scroll != from {
-            self.forward.push(from);
-        }
+        let (a, left) = self.go_to(to);
+        self.forward.extend(left);
         a
     }
 
     fn go_forward(&mut self) -> Vec<Action> {
-        let Some(row) = self.forward.pop() else {
+        let Some(to) = self.forward.pop() else {
             return vec![if self.forward_file { Action::ForwardFile } else { Action::Notice("Nothing to go forward to".into()) }];
         };
-        let from = self.scroll;
-        let a = self.scroll_to(row);
-        if self.scroll != from {
-            self.back.push(from);
-        }
+        let (a, left) = self.go_to(to);
+        self.back.extend(left);
         a
     }
 
@@ -474,6 +491,9 @@ impl App {
     }
 
     fn up(&mut self, n: u32) -> Vec<Action> {
+        if self.scroll == 0 && self.shift > 0 {
+            return vec![Action::Align(Stop { row: 0, shift: 0 }), Action::Status];
+        }
         self.scroll_to(self.scroll.saturating_sub(n))
     }
 
@@ -599,7 +619,19 @@ impl App {
 
     pub fn handle(&mut self, key: Key) -> Vec<Action> {
         let instant = self.instant(key) || self.prompt.is_some();
-        let a = self.handle_key(key);
+        let typed = self.count;
+        let mut a = if typed.is_some() && key == Key::Esc {
+            self.prefix = None;
+            vec![]
+        } else {
+            self.handle_key(key)
+        };
+        if self.prefix.is_none() && !matches!(key, Key::Char('0'..='9')) {
+            self.count = None;
+        }
+        if typed.is_some() && self.count.is_none() {
+            a.insert(0, Action::Status);
+        }
         if instant { a } else { glide(a) }
     }
 
@@ -776,7 +808,8 @@ impl App {
         }
         let has_toc = !self.entries.is_empty();
         match cmd {
-            Cmd::Top => self.scroll_to(0),
+            Cmd::Top | Cmd::Bottom if self.count.is_some() => self.count.map(Action::Line).into_iter().collect(),
+            Cmd::Top => self.up(u32::MAX),
             Cmd::Bottom => self.scroll_to(u32::MAX),
             Cmd::ScrollLeft => vec![Action::ScrollView(-CODE_KEY)],
             Cmd::ScrollRight => vec![Action::ScrollView(CODE_KEY)],
@@ -788,7 +821,6 @@ impl App {
             Cmd::Forward => self.go_forward(),
             Cmd::Find => {
                 self.prompt = Some(String::new());
-                self.numkey = None;
                 vec![Action::Status]
             }
             Cmd::NextMatch => self.next(),
@@ -843,7 +875,7 @@ impl App {
             }
             Key::Ctrl('c') => vec![Action::Quit],
             Key::Ctrl('z') => vec![Action::Suspend],
-            Key::Char(c @ '1'..='9') => self.digit(c),
+            Key::Char(c @ '0'..='9') => self.digit(c),
             _ => vec![],
         }
     }
@@ -856,40 +888,9 @@ impl App {
         }
     }
 
-    fn group(&self, n: usize) -> Vec<usize> {
-        let roots: Vec<usize> = self.entries.iter().enumerate().filter(|(_, e)| e.root).map(|(i, _)| i).collect();
-        let Some(&start) = roots.get(n) else { return vec![] };
-        let mut g = vec![start];
-        g.extend((start + 1..self.entries.len()).take_while(|&i| !self.entries[i].root));
-        g
-    }
-
     fn digit(&mut self, c: char) -> Vec<Action> {
-        let n = c as usize - '1' as usize;
-        let g = self.group(n);
-        if g.is_empty() {
-            return vec![];
-        }
-        let pos = match self.numkey {
-            Some((last, p)) if last == c => (p + 1) % g.len(),
-            _ => 0,
-        };
-        let mut pos = pos;
-        if self.numkey.is_some_and(|(last, _)| last == c) {
-            for _ in 1..g.len() {
-                if self.entries[g[pos]].row.min(self.max_scroll()) != self.scroll {
-                    break;
-                }
-                pos = (pos + 1) % g.len();
-            }
-        }
-        let entry = g[pos];
-        let mut a = self.jump(self.entries[entry].row);
-        self.numkey = Some((c, pos));
-        self.pinned = Some(entry);
-        self.follow_toc();
-        a.push(Action::Status);
-        a
+        self.count = self.count.or((c != '0').then_some(0)).map(|n| n.saturating_mul(10).saturating_add(c as u32 - '0' as u32));
+        if self.count.is_some() { vec![Action::Status] } else { vec![] }
     }
 
     fn cycle_root(&mut self, forward: bool) -> Vec<Action> {
@@ -1845,8 +1846,8 @@ mod tests {
         a.jump(20);
         a.jump(40);
         a.handle(Key::Backspace);
-        assert_eq!(a.history_rows(), [0, 40]);
-        a.set_history_rows(vec![5, 50]);
+        assert_eq!(a.history(), stops(&[0, 40]));
+        a.set_history(stops(&[5, 50]));
         a.handle(Key::Ctrl('i'));
         assert_eq!(a.scroll, 50);
         a.handle(Key::Backspace);
@@ -1947,33 +1948,63 @@ mod tests {
     }
 
     #[test]
-    fn a_digit_on_a_titled_file_jumps_past_the_title() {
+    fn a_number_before_g_or_gg_names_a_line() {
         let mut a = app(200, 20);
-        a.set_headings(&[h(1, "T", 0), h(2, "A", 10), h(3, "a1", 20), h(2, "B", 40)]);
-        a.handle(Key::Char('1'));
-        assert_eq!(a.scroll, 10);
-        a.handle(Key::Char('1'));
-        assert_eq!(a.scroll, 20);
-        a.handle(Key::Char('2'));
-        assert_eq!(a.scroll, 40);
+        let typed = |a: &mut App, keys: &str| keys.chars().flat_map(|c| a.handle(Key::Char(c))).filter(|x| *x != Action::Status).collect::<Vec<_>>();
+        assert_eq!(typed(&mut a, "42G"), [Action::Line(42)]);
+        assert_eq!(typed(&mut a, "100gg"), [Action::Line(100)]);
+        assert_eq!(typed(&mut a, "99999999999G"), [Action::Line(u32::MAX)]);
+        assert_eq!(a.scroll, 0);
+        typed(&mut a, "0G");
+        assert_eq!(a.scroll, a.max_scroll());
+        typed(&mut a, "42j");
+        typed(&mut a, "gg");
+        assert_eq!(a.scroll, 0, "another key drops the number");
     }
 
     #[test]
-    fn t04_digits() {
+    fn esc_drops_a_typed_number_and_nothing_else() {
         let mut a = app(200, 20);
-        a.set_headings(&[h(2, "A", 10), h(3, "a1", 20), h(3, "a2", 30), h(2, "B", 40)]);
-        a.handle(Key::Char('1'));
-        assert_eq!(a.scroll, 10);
-        a.handle(Key::Char('1'));
-        assert_eq!(a.scroll, 20);
-        a.handle(Key::Char('1'));
-        assert_eq!(a.scroll, 30);
-        a.handle(Key::Char('1'));
-        assert_eq!(a.scroll, 10);
-        a.handle(Key::Char('2'));
-        assert_eq!(a.scroll, 40);
-        a.handle(Key::Char('9'));
-        assert_eq!(a.scroll, 40);
+        a.toc_visible = true;
+        a.handle(Key::Char('4'));
+        assert_eq!(a.count, Some(4));
+        assert_eq!(a.handle(Key::Esc), [Action::Status]);
+        assert!(a.toc_visible && a.count.is_none());
+        for c in "42g".chars() {
+            a.handle(Key::Char(c));
+        }
+        assert_eq!(a.handle(Key::Esc), [Action::Status]);
+        assert!(a.toc_visible && a.count.is_none() && a.prefix.is_none());
+        a.handle(Key::Esc);
+        assert!(!a.toc_visible);
+    }
+
+    #[test]
+    fn up_from_the_first_row_goes_to_the_very_top() {
+        let mut a = app(200, 20);
+        a.shift = 9;
+        let top = [Action::Align(Stop { row: 0, shift: 0 }), Action::Status];
+        for k in [Key::Home, Key::Char('k'), Key::WheelUp(0, 0)] {
+            assert_eq!(a.handle(k), top, "{k:?}");
+        }
+        a.scroll = 9;
+        assert_eq!(a.handle(Key::Home), [Action::Glide]);
+    }
+
+    #[test]
+    fn a_jump_of_less_than_a_row_is_one_to_go_back_from() {
+        let mut a = app(200, 20);
+        let to = Stop { row: 0, shift: 9 };
+        assert_eq!(a.jump_to(to), [Action::Align(to), Action::Status]);
+        a.shift = 9;
+        assert_eq!(a.back, stops(&[0]));
+        assert_eq!(a.go_back(), [Action::Align(Stop { row: 0, shift: 0 }), Action::Status]);
+        a.shift = 0;
+        assert_eq!(a.forward, [to]);
+        assert_eq!(a.go_forward(), [Action::Align(to), Action::Status]);
+        a.shift = 9;
+        a.jump_to(to);
+        assert_eq!(a.back, stops(&[0]), "a jump that stays saves nothing");
     }
 
     #[test]
@@ -2032,9 +2063,9 @@ mod tests {
     fn t09_jump_target() {
         let mut a = app(50, 20);
         a.set_headings(&[h(2, "A", 10), h(2, "B", 48)]);
-        a.handle(Key::Char('2'));
+        a.handle(Key::Char('K'));
         assert_eq!(a.scroll, a.max_scroll());
-        a.handle(Key::Char('1'));
+        a.handle(Key::Char('K'));
         assert_eq!(a.scroll, 10);
     }
 
@@ -2303,12 +2334,12 @@ mod tests {
         let mut a = app(200, 20);
         a.set_headings(&[h(2, "A", 10), h(2, "B", 80)]);
         a.scroll = 5;
-        a.handle(Key::Char('2'));
-        assert_eq!(a.scroll, 80);
-        a.handle(Key::Char('1'));
+        a.handle(Key::Char('J'));
         assert_eq!(a.scroll, 10);
-        a.handle(Key::Backspace);
+        a.handle(Key::Char('J'));
         assert_eq!(a.scroll, 80);
+        a.handle(Key::Backspace);
+        assert_eq!(a.scroll, 10);
         a.handle(Key::Backspace);
         assert_eq!(a.scroll, 5);
         assert!(matches!(a.handle(Key::Backspace)[..], [Action::Notice(_)]));
@@ -2586,14 +2617,18 @@ mod tests {
         }
     }
 
+    fn stops(rows: &[u32]) -> Vec<Stop> {
+        rows.iter().map(|&row| Stop { row, shift: 0 }).collect()
+    }
+
     fn help_app() -> App {
         let mut a = app(200, 20);
         a.scroll = 50;
         a.toc_visible = true;
         a.query = "x".into();
         a.matches = vec![10, 60, 100];
-        a.back = vec![3];
-        a.forward = vec![7];
+        a.back = stops(&[3]);
+        a.forward = stops(&[7]);
         let heads: Vec<Heading> = (0..12).map(|i| h(1, "H", i * 15)).collect();
         a.set_headings(&heads);
         a
@@ -2612,7 +2647,7 @@ mod tests {
             a.help,
             a.current,
             a.prefix,
-            a.numkey,
+            a.count,
             a.pinned,
             a.back.len(),
             a.forward.len()
@@ -2625,16 +2660,6 @@ mod tests {
         let map = Keymap::default();
         for name in super::super::keys::SECTIONS.iter().flat_map(|s| s.rows).flat_map(|r| map.row_keys(r)) {
             let name = name.as_str();
-            if name == "1-9" {
-                for c in '1'..='9' {
-                    let mut a = help_app();
-                    let before = fingerprint(&a);
-                    if a.handle(Key::Char(c)).is_empty() && fingerprint(&a) == before {
-                        unbound.push(c.to_string());
-                    }
-                }
-                continue;
-            }
             let Some(ks) = help_keys(name) else { continue };
             let mut contexts = vec![help_app()];
             if matches!(name, "Ctrl-u" | "Ctrl-w") {

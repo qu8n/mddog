@@ -42,7 +42,8 @@ impl Chrome<'_> {
         let cols = usize::from(self.cols);
         let left = term::printable(&self.app.status(self.name));
         let base = term::width(&term::printable(&self.app.status_base(self.name))).max(NOTICE_ROOM.min(cols / 3));
-        let mut right = format!(" {:>3}% ", self.app.percent());
+        let typed = self.app.count.map(|n| format!(" {n}")).unwrap_or_default();
+        let mut right = format!("{typed} {:>3}% ", self.app.percent());
         let mut hints = self.app.hints();
         let hints_width = |h: &[Hint]| h.iter().map(|(k, l, _)| term::width(k) + term::width(l) + 3).sum::<usize>();
         while hints.len() > 1 && base + 2 + hints_width(&hints) + right.len() > cols {

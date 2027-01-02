@@ -321,8 +321,8 @@ fn backspace_after_a_resize_returns_to_the_same_text() {
     tty.write_all(&b"j".repeat(60)).unwrap();
     tty.settle();
     let before = top_after(&trace, "key Char('j')");
-    tty.write_all(b"5").unwrap();
-    top_after(&trace, "key Char('5')");
+    tty.write_all(b"200G").unwrap();
+    top_after(&trace, "key Char('G')");
     // A narrower terminal wraps the text onto more rows.
     let size = libc::winsize { ws_row: 40, ws_col: 60, ws_xpixel: 60 * 18, ws_ypixel: 40 * 38 };
     resize(&tty, size);
@@ -2163,8 +2163,8 @@ fn backspace_after_a_file_switch_and_resize_returns_to_the_same_text() {
     tty.write_all(&b"j".repeat(60)).unwrap();
     tty.settle();
     let before = top_after(&trace, "key Char('j')");
-    tty.write_all(b"5").unwrap();
-    top_after(&trace, "key Char('5')");
+    tty.write_all(b"200G").unwrap();
+    top_after(&trace, "key Char('G')");
     let list = out.lock().unwrap().len();
     tty.write_all(b"\x10\x15").unwrap();
     wait_for(&out, list, b"zulu.md");
@@ -2214,10 +2214,10 @@ fn forward_reopens_the_file_back_left_at_the_same_text() {
     tty.write_all(&b"j".repeat(60)).unwrap();
     tty.settle();
     let before = top_after(&trace, "key Char('j')");
-    tty.write_all(b"5").unwrap();
-    top_after(&trace, "key Char('5')");
+    tty.write_all(b"200G").unwrap();
+    top_after(&trace, "key Char('G')");
     tty.settle();
-    let jumped = top_after(&trace, "key Char('5')");
+    let jumped = top_after(&trace, "key Char('G')");
     tty.write_all(b"\x7f\x7f").unwrap();
     wait_count(&trace, "file opened", 3);
     let size = libc::winsize { ws_row: 40, ws_col: 60, ws_xpixel: 60 * 18, ws_ypixel: 40 * 38 };

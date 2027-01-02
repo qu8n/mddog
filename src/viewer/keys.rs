@@ -340,7 +340,7 @@ pub const SECTIONS: &[Section] = &[
             cmd(Cmd::ScreenDown, &[], "Down a screen"),
             cmd(Cmd::ScreenUp, &[], "Up a screen"),
             cmd(Cmd::Top, &[], "To the top"),
-            cmd(Cmd::Bottom, &[], "To the bottom"),
+            cmd(Cmd::Bottom, &[], "To the bottom, or to a line typed first"),
             cmd(Cmd::ScrollLeft, &[], "Wide code and tables left"),
             cmd(Cmd::ScrollRight, &[], "Wide code and tables right"),
             cmd(Cmd::Back, &[], "Back to before a jump or the last file"),
@@ -375,7 +375,6 @@ pub const SECTIONS: &[Section] = &[
         name: "Contents",
         rows: &[
             cmd(Cmd::ToggleToc, &[], "Show or hide the table of contents"),
-            row(&["1-9"], "Jump to section N, again for subsections"),
             cmd(Cmd::NextSection, &[], "Next section"),
             cmd(Cmd::PrevSection, &[], "Previous section"),
             cmd(Cmd::TocDown, &[], "Scroll the list down"),

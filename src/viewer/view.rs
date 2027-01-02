@@ -365,7 +365,6 @@ pub struct Viewer {
     code: bool,
     base: PathBuf,
     doc_px: u32,
-    phase: u32,
     tracked: Option<Tracked>,
     cache: Cache,
     img_col: u16,
@@ -601,7 +600,6 @@ fn start(file: PathBuf, stdin: bool, list: Option<PathBuf>, line: Option<u32>, s
         code: false,
         base,
         doc_px: 0,
-        phase: 0,
         tracked: None,
         cache,
         img_col: 0,
@@ -1013,6 +1011,10 @@ impl Viewer {
     }
 
     fn act_all(&mut self, actions: Vec<Action>) -> bool {
+        // An editor's line can leave the rows a few px down, which would cut the page's top.
+        if self.app.scroll == 0 && self.held().is_none() && actions.iter().any(|a| matches!(a, Action::Scroll | Action::Glide)) && !actions.iter().any(|a| matches!(a, Action::Align(_))) {
+            self.align_rows(0);
+        }
         let mut show = false;
         for a in actions {
             show |= self.act(a);
@@ -1026,12 +1028,15 @@ impl Viewer {
     fn act(&mut self, a: Action) -> bool {
         if matches!(a, Action::Scroll | Action::Glide) && self.held().is_none() {
             self.tracked = None;
-            // An editor's line can leave the rows a few px down, which would cut the page's top.
-            if self.app.scroll == 0 {
-                self.align_rows(0);
-            }
         }
         match a {
+            Action::Align(to) => {
+                self.tracked = None;
+                // A page that now fits the view doesn't move.
+                let row = self.align_rows(if self.end_px() == 0 { 0 } else { to.shift + to.row * self.cell_h });
+                self.app.scroll = row.min(self.app.max_scroll());
+                true
+            }
             Action::Scroll => {
                 self.glide = None;
                 true
@@ -1040,6 +1045,7 @@ impl Viewer {
                 self.start_glide();
                 true
             }
+            Action::Line(n) => self.go_to_line(n, 0),
             Action::Status => {
                 self.draw_chrome();
                 false
@@ -1572,12 +1578,15 @@ impl Viewer {
 
     /// Scrolls to `row` as a link does, saving the place for Backspace.
     fn jump_to(&mut self, row: u32) -> bool {
-        let from = self.app.scroll;
-        let actions = self.app.jump(row);
-        // A jump that didn't move saved no place to go back to.
-        let moved = self.app.scroll != from;
+        self.jump_with(|app| app.jump(row))
+    }
+
+    fn jump_with(&mut self, jump: impl FnOnce(&mut App) -> Vec<Action>) -> bool {
+        let from = self.scroll_px();
+        let actions = jump(&mut self.app);
         let show = self.act_all(actions);
-        if moved {
+        // A jump that didn't move saved no place to go back to.
+        if self.scroll_px() != from {
             let how = self.app.keys.hint(Cmd::Back).map_or_else(|| "A click here goes back".into(), |b| format!("{} or a click here goes back", b.name()));
             self.notify_with(&how, OnClick::GoBack, NOTICE);
         }
@@ -1608,7 +1617,11 @@ impl Viewer {
 
     fn row_of(&self, css_y: f64) -> u32 {
         let px = (css_y * self.scale).max(0.0) as u32;
-        px.saturating_sub(self.phase) / self.cell_h
+        px.saturating_sub(self.app.shift) / self.cell_h
+    }
+
+    fn stop_of(&self, px: u32) -> app::Stop {
+        app::Stop { row: px / self.cell_h, shift: px % self.cell_h }
     }
 
     fn viewport_rows(&self) -> u32 {
@@ -1616,7 +1629,7 @@ impl Viewer {
     }
 
     fn scroll_px(&self) -> u32 {
-        self.phase + self.app.scroll * self.cell_h
+        self.app.shift + self.app.scroll * self.cell_h
     }
 
     /// Where the view is in the content, so a new layout can come back to it. None at the top.
@@ -1625,7 +1638,7 @@ impl Viewer {
     }
 
     fn history_anchors(&self) -> Vec<Option<position::Anchor>> {
-        self.app.history_rows().iter().map(|&r| if r > 0 { self.anchor_at(self.phase + r * self.cell_h) } else { None }).collect()
+        self.app.history().iter().map(|s| self.anchor_at(s.shift + s.row * self.cell_h)).collect()
     }
 
     fn anchor_at(&self, px: u32) -> Option<position::Anchor> {
@@ -1667,16 +1680,14 @@ impl Viewer {
     }
 
     fn restore_history(&mut self, anchors: &[Option<position::Anchor>], line: impl Fn(u32) -> u32) {
-        let rows = self
+        let stops = self
             .app
-            .history_rows()
+            .history()
             .iter()
             .zip(anchors)
-            .map(|(&r, a)| {
-                a.and_then(|a| position::restore(&self.layout.rows, position::Anchor { line: line(a.line), offset: a.offset })).map_or(r, |y| self.px_of(y).saturating_sub(self.phase) / self.cell_h)
-            })
+            .map(|(&s, a)| a.and_then(|a| position::restore(&self.layout.rows, position::Anchor { line: line(a.line), offset: a.offset })).map_or(s, |y| self.stop_of(self.px_of(y))))
             .collect();
-        self.app.set_history_rows(rows);
+        self.app.set_history(stops);
     }
 
     /// Where the view is drawn: the glide's position while one runs, else `scroll_px`.
@@ -2001,14 +2012,14 @@ impl Viewer {
     }
 
     fn lay_rows(&mut self, phase: u32, scroll: u32) {
-        self.phase = phase;
+        self.app.shift = phase;
         let headings: Vec<Heading> = self.layout.headings.iter().map(|(l, t, y)| Heading { level: *l, title: t.clone(), row: self.row_of(*y) }).collect();
-        self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.phase).div_ceil(self.cell_h), scroll, &headings);
+        self.app.layout(self.viewport_rows(), self.doc_px.saturating_sub(self.app.shift).div_ceil(self.cell_h), scroll, &headings);
     }
 
     /// The view stops only on rows, so this shifts them by less than one to start one at `px`. Returns that row.
     fn align_rows(&mut self, px: u32) -> u32 {
-        if px % self.cell_h != self.phase {
+        if px % self.cell_h != self.app.shift {
             self.glide = None;
             self.lay_rows(px % self.cell_h, self.app.scroll);
             let rows = self.match_rows();
@@ -2187,7 +2198,7 @@ impl Viewer {
                 v.scroll_px,
                 t0.elapsed().as_secs_f64() * 1000.0,
                 self.app.scroll,
-                self.phase,
+                self.app.shift,
                 self.cache.placed(),
                 self.cache.resident(),
                 self.scale,
@@ -2646,15 +2657,14 @@ impl Viewer {
         if self.listing {
             show |= self.close_list();
         }
-        let Some(line) = req.line else { return Ok(show) };
-        let from = self.scroll_px();
-        if let Some(px) = self.level_px(line, req.row, false) {
-            let row = self.align_rows(px);
-            show |= self.jump_to(row);
-            // Again, since a jump to the first row undoes it.
-            self.align_rows(px);
-        }
-        Ok(show || self.scroll_px() != from)
+        Ok(show | req.line.is_some_and(|line| self.go_to_line(line, req.row)))
+    }
+
+    /// Returns whether to show.
+    fn go_to_line(&mut self, line: u32, row: u32) -> bool {
+        let Some(px) = self.level_px(line, row, false) else { return false };
+        let to = self.stop_of(px);
+        self.jump_with(|app| app.jump_to(to))
     }
 
     fn uncover(&mut self) -> bool {

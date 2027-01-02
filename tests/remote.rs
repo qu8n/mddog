@@ -633,10 +633,44 @@ fn a_jump_near_the_top_lands_in_one_place() {
         let from_top = jump(line, &v);
         press(&mut v, "G");
         assert_eq!(jump(line, &v), from_top, "line {line}");
-        near += usize::from((1..38).contains(&from_top));
+        if (1..38).contains(&from_top) {
+            near += 1;
+            press(&mut v, "101G\x7f");
+            assert_eq!(d.px(), from_top, "Backspace to line {line}");
+            press(&mut v, "gg");
+            assert_eq!((d.px(), jump(line, &v)), (0, from_top), "gg from line {line}");
+            let top = || d.report().rsplit(':').next().unwrap().parse::<u32>().unwrap();
+            let before = top();
+            press(&mut v, "101G");
+            d.write("a.md", &format!("{}\n\n{}", "new\n\n".repeat(20).trim_end(), paragraphs(150)));
+            until("the save never showed", || top() == 141);
+            v.tty.settle();
+            press(&mut v, "\x7f");
+            // The line above shows too, where the page's top margin was.
+            assert!((before + 38..=before + 40).contains(&top()), "a save moved where Backspace goes for line {line}: {}", top());
+            d.write("a.md", &paragraphs(150));
+            until("the second save never showed", || top() == before);
+            v.tty.settle();
+        }
         press(&mut v, "gg");
     }
     assert!(near > 0, "no line put the page between its first two rows");
+    quits(v);
+}
+
+#[test]
+fn back_leaves_a_page_that_now_fits_the_view_at_its_top() {
+    let d = Dir::new("fits");
+    let mut v = d.listen();
+    assert!(d.connect().ask(r#"{"line":101,"row":20}"#)["error"].is_null());
+    v.tty.settle();
+    assert_ne!(d.px() % 38, 0);
+    press(&mut v, "42G");
+    d.write("a.md", &paragraphs(3));
+    until("the save never showed", || d.px() == 0);
+    v.tty.settle();
+    press(&mut v, "\x7f");
+    assert_eq!(d.px(), 0);
     quits(v);
 }
 
@@ -822,4 +856,36 @@ fn a_run_folder_others_can_open_is_left_alone() {
         let out = d.mdd(args);
         assert_eq!((out.status.code(), String::from_utf8_lossy(&out.stderr).as_ref()), (Some(1), "mdd: no mdd is open\n"), "{args:?}");
     }
+}
+
+#[test]
+fn a_number_and_a_capital_g_go_to_that_line() {
+    let d = Dir::new("goto");
+    let mut v = d.listen();
+    press(&mut v, "101G");
+    d.shows("a.md", 101);
+    press(&mut v, "51gg");
+    d.shows("a.md", 51);
+    let at = d.px();
+    press(&mut v, "101gg");
+    press(&mut v, "\x7f");
+    assert_eq!(d.px(), at, "Backspace went to another place");
+    // To the row of line 101, but between two lines.
+    press(&mut v, "101G");
+    let line = d.px();
+    press(&mut v, "51G");
+    while d.px() / 38 < line / 38 {
+        press(&mut v, "j");
+    }
+    assert_ne!(d.px(), line);
+    press(&mut v, "\x7f");
+    assert_eq!(d.px(), line, "Backspace didn't move by less than a row");
+    press(&mut v, "9999G");
+    let end = d.px();
+    press(&mut v, "1G");
+    d.shows("a.md", 1);
+    press(&mut v, "G");
+    // `G` stops at whole rows of 38 px.
+    assert!(d.px().abs_diff(end) < 38, "a line past the end goes to the end");
+    quits(v);
 }
